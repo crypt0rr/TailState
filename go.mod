@@ -6,7 +6,7 @@ require (
 	github.com/nicholas-fedor/shoutrrr v0.25.1
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.63.0
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (

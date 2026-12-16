@@ -21,7 +21,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 # CA certificates and the empty /data directory are architecture-independent,
 # so this stage also runs natively on the build platform.
-FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime-files
+FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime-files
 # The data volume holds the SQLite database and its WAL; keep it private to
 # the service user so a fresh named volume is not readable by other users.
 RUN mkdir -p /data \

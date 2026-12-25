@@ -69,7 +69,10 @@
   </form>
 
   {{if .Error}}<div class="error" role="alert">{{.Error}}</div>{{end}}
-  {{if .History.Truncated}}<div class="notice" role="status">This page reached its {{.History.ByteLimit}}-byte history read budget. Older batches were not loaded{{if .History.TruncationReason}} ({{.History.TruncationReason}}){{end}}. Narrow the filters to inspect more detail.</div>{{end}}
+  {{- range .HistorySkipped}}
+  <div class="notice" role="status">Batch #{{.ID}} is not shown: its changes are larger than the {{$.History.ByteLimit}}-byte history read budget of one page. {{if .URL}}<a href="{{.URL}}">Open batch #{{.ID}}</a> and narrow{{else}}Narrow{{end}} the filters, for example to one collector or resource, to see its changes.</div>
+  {{- end}}
+  {{if and .History.Truncated (not .HistorySkipped)}}<div class="notice" role="status">This page reached its {{.History.ByteLimit}}-byte history read budget. Older batches were not loaded{{if .History.TruncationReason}} ({{.History.TruncationReason}}){{end}}. Narrow the filters to inspect more detail.</div>{{end}}
 
   {{if .History.Batches}}
   <div class="history-list">
@@ -173,7 +176,7 @@
     {{- end}}
   </nav>
   {{end}}
-  {{if not .History.Batches}}
+  {{if not (or .History.Batches .HistorySkipped)}}
   <div class="empty-state"><strong>No changes match these filters</strong><span>TailState keeps changes quiet during the initial baseline. New additions, modifications, and removals will appear here after polling.</span></div>
   {{end}}
 </section>

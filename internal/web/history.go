@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -20,7 +21,6 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter := historyFilter(r)
-	dateError := historyDateError(r)
 	history, err := s.store.ListHistory(r.Context(), filter)
 	if err != nil {
 		http.Error(w, "load history", http.StatusInternalServerError)
@@ -33,7 +33,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		HistoryCollectors: knownCollectors(),
 		HistoryEventTypes: []string{"created", "changed", "removed"},
 		HistorySeverities: []string{string(model.SeverityHigh), string(model.SeverityMedium), string(model.SeverityLow)},
-		Error:             dateError,
+		Error:             historyFilterError(r),
 	}
 	data.HistoryFrom, data.HistoryTo = historyDateValues(filter)
 	data.EvidenceSigningKeyID, _ = s.store.EvidenceSigningKeyID(r.Context())
@@ -43,6 +43,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	if history.HasPrev {
 		data.HistoryPrevURL = historyNewerURL(filter, history.PrevCursor)
 	}
+	data.HistorySkipped = historySkipped(filter, history.SkippedBatches)
 	data.HistoryExportURL = historyExportURL(filter)
 	data.HistoryExportFields = historyExportFields(filter)
 	s.render(w, "history", data)
@@ -52,11 +53,16 @@ func (s *Server) historyExport(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAuth(w, r, false); !ok {
 		return
 	}
+	if problems := evidenceQueryProblems(url.ParseQuery(r.URL.RawQuery)); len(problems) > 0 {
+		http.Error(w, "history export refused: "+strings.Join(problems, " "), http.StatusBadRequest)
+		return
+	}
 	filter := evidenceExportFilter(r)
 	pack, err := s.store.ExportEvidencePack(r.Context(), filter)
 	if err != nil {
-		if errors.Is(err, store.ErrEvidencePackTooLarge) {
-			http.Error(w, "history export is too large: the newest matching batch alone exceeds the evidence pack size limit; narrow the filters and try again", http.StatusRequestEntityTooLarge)
+		var tooLarge *store.EvidenceBatchTooLargeError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, fmt.Sprintf("history export is too large: batch %[1]d alone exceeds the evidence pack size limit. To export the older batches without it, enter %[1]d as the next cursor under \"Download next part\" on the History page. To export part of batch %[1]d, narrow the filters, for example to one collector or resource; this helps only while the batch's complete ledger payload fits in a pack.", tooLarge.BatchID), http.StatusRequestEntityTooLarge)
 			return
 		}
 		http.Error(w, "export history", http.StatusInternalServerError)
@@ -93,10 +99,30 @@ const historyDateLayout = "2006-01-02"
 func evidenceExportFilter(r *http.Request) store.HistoryFilter {
 	filter := historyFilter(r)
 	filter.Limit = 0
-	if limit, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit"))); err == nil && limit > 0 {
+	if limit, ok := historyLimit(r.URL.Query().Get("limit")); ok {
 		filter.Limit = limit
 	}
 	return filter
+}
+
+// maxHistoryLimit is the largest number of batches in one API history page or
+// evidence pack.
+const maxHistoryLimit = 100
+
+// historyLimit parses a "limit" value. A limit above the maximum, however
+// large, is reduced to it.
+func historyLimit(value string) (int, bool) {
+	limit, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0, false
+	}
+	return min(limit, maxHistoryLimit), limit > 0
+}
+
+// historyID parses a batch ID or cursor value of at least minimum.
+func historyID(value string, minimum int64) (int64, bool) {
+	id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	return id, err == nil && id >= minimum
 }
 
 func historyFilter(r *http.Request) store.HistoryFilter {
@@ -107,62 +133,104 @@ func historyFilter(r *http.Request) store.HistoryFilter {
 		ResourceID: strings.TrimSpace(query.Get("resource")),
 		Limit:      20,
 	}
-	if cursor, err := strconv.ParseInt(query.Get("cursor"), 10, 64); err == nil && cursor > 0 {
+	if cursor, ok := historyID(query.Get("cursor"), 0); ok {
 		filter.Cursor = cursor
 	}
-	if batch, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("batch")), 10, 64); err == nil && batch > 0 {
+	if batch, ok := historyID(query.Get("batch"), 1); ok {
 		filter.BatchID = batch
 	}
-	if severity, ok := model.ParseSeverity(r.URL.Query().Get("severity")); ok {
+	if severity, ok := model.ParseSeverity(query.Get("severity")); ok {
 		filter.Severity = string(severity)
 	}
-	if after, err := strconv.ParseInt(query.Get("after"), 10, 64); err == nil && after > 0 && filter.Cursor == 0 {
+	if after, ok := historyID(query.Get("after"), 0); ok && filter.Cursor == 0 {
 		filter.After = after
 	}
 	if from, err := time.Parse(historyDateLayout, strings.TrimSpace(query.Get("from"))); err == nil {
 		filter.From = from
 	}
 	if to, err := time.Parse(historyDateLayout, strings.TrimSpace(query.Get("to"))); err == nil {
-		filter.Until = to.AddDate(0, 0, 1)
+		// The bound after 9999-12-31 would be in the year 10000, which sorts
+		// before every stored time because times are compared as text. No
+		// stored change is later than that day, so the range stays open.
+		if until := to.AddDate(0, 0, 1); until.Year() <= 9999 {
+			filter.Until = until
+		}
 	}
 	return filter
 }
 
-// historyDateError explains a date filter that historyFilter ignored or
-// that cannot match anything.
-func historyDateError(r *http.Request) string {
-	query := r.URL.Query()
-	var parsed [2]time.Time
-	for index, name := range []string{"from", "to"} {
-		value := strings.TrimSpace(query.Get(name))
-		if value == "" {
-			continue
-		}
-		date, err := time.Parse(historyDateLayout, value)
-		if err != nil {
-			return "Dates must use the YYYY-MM-DD format; the invalid date was ignored."
-		}
-		parsed[index] = date
+// historyQueryProblems explains each filter or paging value that is present
+// but not valid. historyFilter ignores such a value. The API refuses it,
+// because a client would otherwise silently receive more than it asked for.
+// An empty value counts as absent: the History form submits every field.
+//
+// parseErr is the error of url.ParseQuery, which leaves out a value that it
+// cannot decode, such as "severity=high%". Without it that value would look
+// absent.
+func historyQueryProblems(query url.Values, parseErr error) []string {
+	var problems []string
+	if parseErr != nil {
+		problems = append(problems, "The query string has a value that cannot be decoded; write % as %25 and ; as %3B.")
 	}
-	if !parsed[0].IsZero() && !parsed[1].IsZero() && parsed[1].Before(parsed[0]) {
-		return "The end date is before the start date, so no changes can match."
+	check := func(name, want string, valid func(value string) bool) {
+		if value := strings.TrimSpace(query.Get(name)); value != "" && !valid(value) {
+			problems = append(problems, "The "+name+" value must be "+want+".")
+		}
 	}
-	return ""
+	for _, name := range []string{"from", "to"} {
+		check(name, "a date in the YYYY-MM-DD format", func(value string) bool {
+			_, err := time.Parse(historyDateLayout, value)
+			return err == nil
+		})
+	}
+	check("severity", "high, medium, or low", func(value string) bool {
+		_, ok := model.ParseSeverity(value)
+		return ok
+	})
+	check("batch", "a batch ID of 1 or more", func(value string) bool {
+		_, ok := historyID(value, 1)
+		return ok
+	})
+	for _, name := range []string{"cursor", "after"} {
+		check(name, "a batch ID, or 0 to start at the newest batch", func(value string) bool {
+			_, ok := historyID(value, 0)
+			return ok
+		})
+	}
+	check("limit", "a whole number of 1 or more", func(value string) bool {
+		_, ok := historyLimit(value)
+		return ok
+	})
+	return problems
 }
 
-// historyDatesValid reports whether every supplied from/to date parses. The
-// History page ignores an invalid date and explains why; the API refuses it,
-// because a client would otherwise silently receive an unfiltered page.
-func historyDatesValid(r *http.Request) bool {
-	query := r.URL.Query()
-	for _, name := range []string{"from", "to"} {
-		if value := strings.TrimSpace(query.Get(name)); value != "" {
-			if _, err := time.Parse(historyDateLayout, value); err != nil {
-				return false
-			}
-		}
+// evidenceQueryProblems is historyQueryProblems for an evidence export. An
+// export only pages towards older batches, so it refuses "after" instead of
+// ignoring it. The value 0 asks for nothing and stays valid.
+func evidenceQueryProblems(query url.Values, parseErr error) []string {
+	after := strings.TrimSpace(query.Get("after"))
+	query.Del("after")
+	problems := historyQueryProblems(query, parseErr)
+	if after != "" && after != "0" {
+		problems = append(problems, "An evidence export does not support the after value; use cursor to page towards older batches.")
 	}
-	return true
+	return problems
+}
+
+// historyFilterError tells a History page user which values historyFilter
+// ignored, and that a reversed date range cannot match anything.
+func historyFilterError(r *http.Request) string {
+	query, parseErr := url.ParseQuery(r.URL.RawQuery)
+	messages := historyQueryProblems(query, parseErr)
+	if len(messages) > 0 {
+		messages = append(messages, "Values that are not valid were ignored.")
+	}
+	from, fromErr := time.Parse(historyDateLayout, strings.TrimSpace(query.Get("from")))
+	to, toErr := time.Parse(historyDateLayout, strings.TrimSpace(query.Get("to")))
+	if fromErr == nil && toErr == nil && to.Before(from) {
+		messages = append(messages, "The end date is before the start date, so no changes can match.")
+	}
+	return strings.Join(messages, " ")
 }
 
 // historyDateValues returns the from/to form values for a filter.
@@ -217,6 +285,28 @@ func historyNewerURL(filter store.HistoryFilter, after int64) string {
 	values := historyQuery(filter)
 	values.Set("after", strconv.FormatInt(after, 10))
 	return "/history?" + values.Encode()
+}
+
+// historySkippedBatch is a batch that is too large for one History page. URL
+// opens that batch alone with the active filters, so it can be narrowed; it is
+// empty when the page already shows only that batch.
+type historySkippedBatch struct {
+	ID  int64
+	URL string
+}
+
+func historySkipped(filter store.HistoryFilter, ids []int64) []historySkippedBatch {
+	skipped := make([]historySkippedBatch, 0, len(ids))
+	for _, id := range ids {
+		batch := historySkippedBatch{ID: id}
+		if filter.BatchID == 0 {
+			single := filter
+			single.BatchID = id
+			batch.URL = "/history?" + historyQuery(single).Encode()
+		}
+		skipped = append(skipped, batch)
+	}
+	return skipped
 }
 
 // historyExportPartURL requests the evidence pack part that follows a

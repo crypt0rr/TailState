@@ -16,9 +16,15 @@ rollback requires restoring the backup taken before the upgrade. See
 ### Changed
 - After saving monitoring settings, the Status page names the settings that changed and says when the webhook secret was removed. Secret values are never shown (#399).
 - Signed-in administrators who open a TailState link from another website, such as a web chat, now reach Status, History, or Settings without signing in again. Without a session, the login form appears after at most one automatic reload. The session cookie stays `SameSite=Strict` (#419).
+- `/api/v1/history`, `/api/v1/evidence`, and the History evidence download refuse an invalid `from`, `to`, `severity`, `batch`, `cursor`, `after`, or `limit` value with `400` and name the parameter, instead of ignoring it. A query string that cannot be decoded, such as one with a bare `%` or `;` in a value, is refused too. Evidence also refuses `after`, which it never applied. The History page ignores such a value and says so. A `limit` above 100 is still reduced to 100 (#410).
 
 ### Fixed
 - Keep "Remove the configured webhook secret" ticked after a refused or failed settings save, so a retry with the right password removes the secret (#399).
+- A change batch larger than the whole History page budget no longer traps paging. `next` and `prev` continue past it, `/api/v1/history` names it in the new `skipped_batches` field, and the History page links to it and explains how to narrow it, also when opened from a notification link (#394).
+- An evidence export refused with `413` now names the batch that does not fit: the API returns `skipped_batches` and `next_cursor`, and the History download names it in its message, so the older batches can be exported without it (#400).
+- Evidence packs verify again when a changed or removed resource had a previous snapshot that was already truncated. History and packs report the original size and hash, also for rows already stored; export a pack that failed for this reason again (#401).
+- `tailstate evidence audit` no longer reports a false digest mismatch when retention removes a batch while the audit reads it (#402).
+- An end date of `9999-12-31` means no end date in History, the API, and evidence packs, instead of matching nothing (#410).
 
 ## [0.20.5] - 2026-12-25
 

@@ -264,8 +264,14 @@ type HistoryPage struct {
 	HasNext    bool
 	// PrevCursor and HasPrev describe the adjacent page of newer batches:
 	// request it with HistoryFilter.After set to PrevCursor.
-	PrevCursor       int64
-	HasPrev          bool
+	PrevCursor int64
+	HasPrev    bool
+	// SkippedBatches names, newest first, the matching batches that are left
+	// out because each one is larger than the whole page budget. The cursors
+	// continue past them, so every batch is either returned or named once.
+	SkippedBatches []int64
+	// Truncated reports that the byte budget ended the page early or left out
+	// the SkippedBatches.
 	Truncated        bool
 	BytesRead        int64
 	ByteLimit        int64

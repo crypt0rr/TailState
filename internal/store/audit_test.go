@@ -538,3 +538,37 @@ func TestEvidenceAuditHeadReadsShareOneSnapshot(t *testing.T) {
 		t.Fatalf("follow-up audit result=%+v err=%v", after, err)
 	}
 }
+
+// TestEvidenceAuditPayloadReadsShareOneSnapshot lets retention remove each
+// batch exactly between the audit's read of the batch row and of its events.
+// The audit must see every batch complete or gone, never without its events,
+// which would be reported as tampering.
+func TestEvidenceAuditPayloadReadsShareOneSnapshot(t *testing.T) {
+	st, ctx := auditFixture(t)
+	readonly, err := OpenEvidenceReadOnly(st.databasePath, st.box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { readonly.Close() })
+	removed := 0
+	evidenceLedgerPayloadBetweenReads = func(batchID int64) {
+		_, batches, err := deleteExpiredBatches(ctx, st.db, "SELECT b.id,(SELECT COUNT(*) FROM events WHERE events.batch_id=b.id) FROM event_batches b WHERE b.id=? LIMIT ?", []any{batchID, 1})
+		if err != nil || batches != 1 {
+			t.Errorf("retention removed %d batches for batch %d: %v", batches, batchID, err)
+		}
+		removed++
+	}
+	t.Cleanup(func() { evidenceLedgerPayloadBetweenReads = nil })
+
+	during, err := readonly.AuditEvidenceLedger(ctx, EvidenceAuditOptions{})
+	if err != nil || !during.Complete || during.VerifiedEntries != during.Entries || during.UnverifiableEntries != 0 {
+		t.Fatalf("audit during retention result=%+v err=%v", during, err)
+	}
+	if removed == 0 || int64(removed) != during.Entries {
+		t.Fatalf("retention removed %d of %d audited batches", removed, during.Entries)
+	}
+	after, err := readonly.AuditEvidenceLedger(ctx, EvidenceAuditOptions{})
+	if err != nil || !after.Complete || after.UnverifiableEntries != after.Entries || after.Entries != during.Entries {
+		t.Fatalf("audit after retention result=%+v err=%v", after, err)
+	}
+}

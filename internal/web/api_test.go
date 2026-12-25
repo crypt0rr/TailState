@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -133,7 +134,9 @@ type ndjsonLine struct {
 	ByteLimit  int64  `json:"byte_limit"`
 	Batches    int    `json:"batches"`
 	NextCursor int64  `json:"next_cursor"`
-	Events     []struct {
+	// SkippedBatches is the trailer's list of batches too large for a page.
+	SkippedBatches []int64 `json:"skipped_batches"`
+	Events         []struct {
 		Name   string          `json:"name"`
 		After  json.RawMessage `json:"after"`
 		Fields []struct {
@@ -284,6 +287,117 @@ func TestAPIHistoryPagesAreBoundedAndResumable(t *testing.T) {
 	batches, page := parseNDJSON(t, apiGet(f.server, "/api/v1/history?limit=1", token).Body.String())
 	if len(batches) != 1 || !page.HasNext || !strings.Contains(page.Next, "limit=1") {
 		t.Fatalf("limit not applied or not carried forward: %d %+v", len(batches), page)
+	}
+}
+
+// addOversizedBatch records one poll whose batch exceeds the fixture's 4 KiB
+// History budget, followed by one more small batch. It returns the oversized
+// batch ID.
+func (f *apiFixture) addOversizedBatch(t *testing.T) int64 {
+	t.Helper()
+	ctx := context.Background()
+	generation, err := f.st.SettingsGeneration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poll := func(hostname string) int64 {
+		t.Helper()
+		resources := []model.Resource{{ID: "device-1", Type: "device", Name: "server", Data: map[string]any{"hostname": hostname}}}
+		for index := range 40 {
+			id := fmt.Sprintf("fleet-%02d", index)
+			resources = append(resources, model.Resource{ID: id, Type: "device", Name: id, Data: map[string]any{"hostname": id}})
+		}
+		batch, err := f.st.ApplyBatchWithBatch(ctx, generation, []model.Collected{{Collector: "devices", Resources: resources}}, notify.TextDigest("poll"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if batch.ID == 0 {
+			t.Fatal("poll recorded no batch")
+		}
+		return batch.ID
+	}
+	oversized := poll("fleet-added")
+	poll("after-the-fleet")
+	return oversized
+}
+
+// TestAPIHistoryLinksContinuePastAnOversizedBatch follows the documented
+// contract over a history with a batch no page can hold: following "next"
+// until has_next is false visits every other batch once, names the oversized
+// one in skipped_batches once, and ends. "prev" does the same on the way back.
+func TestAPIHistoryLinksContinuePastAnOversizedBatch(t *testing.T) {
+	f := newAPIFixture(t, 3)
+	oversized := f.addOversizedBatch(t)
+	token := f.createToken(t, store.ScopeHistoryRead)
+	follow := func(target string, link func(body string) string) (seen map[int64]int, skipped []int64, last string) {
+		t.Helper()
+		seen = map[int64]int{}
+		for pages := 1; target != ""; pages++ {
+			if pages > 10 {
+				t.Fatalf("paging did not end; last request %s", target)
+			}
+			last = apiGet(f.server, target, token).Body.String()
+			batches, page := parseNDJSON(t, last)
+			for _, batch := range batches {
+				seen[batch.ID]++
+			}
+			skipped = append(skipped, page.SkippedBatches...)
+			target = link(last)
+		}
+		return seen, skipped, last
+	}
+	next := func(body string) string { _, page := parseNDJSON(t, body); return page.Next }
+	prev := func(body string) string { return pageLinks(t, body).Prev }
+	seen, skipped, last := follow("/api/v1/history?limit=100", next)
+	if len(seen) != 4 || seen[oversized] != 0 || fmt.Sprint(skipped) != fmt.Sprint([]int64{oversized}) {
+		t.Fatalf("next chain returned %v and named %v, want four other batches and [%d]", seen, skipped, oversized)
+	}
+	back, skipped, _ := follow(prev(last), prev)
+	if len(back) == 0 || back[oversized] != 0 || fmt.Sprint(skipped) != fmt.Sprint([]int64{oversized}) {
+		t.Fatalf("prev chain returned %v and named %v, want [%d]", back, skipped, oversized)
+	}
+	for id, count := range back {
+		if count != 1 {
+			t.Fatalf("prev chain returned batch %d %d times", id, count)
+		}
+	}
+
+	// The named batch can be read in parts by narrowing it.
+	batches, page := parseNDJSON(t, apiGet(f.server, "/api/v1/history?resource=fleet-07&batch="+strconv.FormatInt(oversized, 10), token).Body.String())
+	if len(batches) != 1 || batches[0].ID != oversized || len(batches[0].Events) != 1 || len(page.SkippedBatches) != 0 {
+		t.Fatalf("narrowed oversized batch=%+v page=%+v", batches, page)
+	}
+}
+
+// TestHistoryPageExplainsAnOversizedBatch checks the operator's view: the page
+// names the batch and links to it with the active filters, and the
+// notification deep link says why nothing is shown and how to narrow it
+// instead of claiming that no changes match.
+func TestHistoryPageExplainsAnOversizedBatch(t *testing.T) {
+	f := newAPIFixture(t, 1)
+	oversized := f.addOversizedBatch(t)
+	id := strconv.FormatInt(oversized, 10)
+	page := authGet(t, f.server, "/history?collector=devices", f.cookies).Body.String()
+	assertAccessiblePage(t, "history", page)
+	notice := flashText(t, page, "notice")
+	if !strings.Contains(notice, "Batch #"+id+" is not shown") || !strings.Contains(notice, "4096-byte history read budget") || !strings.Contains(html.UnescapeString(page), `href="/history?batch=`+id+`&collector=devices"`) {
+		t.Fatalf("list does not name and link the oversized batch: %q", notice)
+	}
+	if !strings.Contains(page, "after-the-fleet") {
+		t.Fatal("the other batches of the page are missing")
+	}
+
+	deepLink := authGet(t, f.server, "/history?batch="+id, f.cookies).Body.String()
+	assertAccessiblePage(t, "history", deepLink)
+	if strings.Contains(deepLink, "No changes match these filters") || strings.Contains(deepLink, "Older batches were not loaded") || strings.Contains(deepLink, "Open batch #") {
+		t.Fatal("deep link to an oversized batch shows the wrong explanation")
+	}
+	if !strings.Contains(deepLink, "Batch #"+id+" is not shown") || !strings.Contains(deepLink, "Narrow the filters, for example to one collector or resource") {
+		t.Fatal("deep link to an oversized batch does not explain how to see its changes")
+	}
+	narrowed := authGet(t, f.server, "/history?batch="+id+"&resource=fleet-07", f.cookies).Body.String()
+	if !strings.Contains(narrowed, `id="batch-`+id+`"`) || strings.Contains(narrowed, "is not shown") {
+		t.Fatal("narrowing the oversized batch does not show its changes")
 	}
 }
 
@@ -582,6 +696,156 @@ func TestAPIHistoryFiltersAndCursorsMatchHistoryPage(t *testing.T) {
 	for _, path := range []string{"/api/v1/history?from=yesterday", "/api/v1/evidence?to=2026-13-40"} {
 		if response := apiGet(f.server, path, token); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "invalid_request") {
 			t.Fatalf("%s: invalid date answered %d", path, response.Code)
+		}
+	}
+}
+
+// TestInvalidHistoryQueryValuesAreNeverIgnoredSilently covers every filter
+// and paging parameter: a value that is present but not valid must not return
+// data as if it had been applied. The API and the signed download refuse it
+// and name the parameter; the History page stays usable and says so.
+func TestInvalidHistoryQueryValuesAreNeverIgnoredSilently(t *testing.T) {
+	f := newAPIFixture(t, 2)
+	token := f.createToken(t, store.ScopeHistoryRead, store.ScopeEvidenceRead)
+	for _, query := range []string{
+		"from=05/10/2026", "to=2026-13-40",
+		"severity=critical", "severity=high,low",
+		"batch=abc", "batch=0", "batch=-1", "batch=1.5",
+		"cursor=abc", "cursor=-1", "cursor=99999999999999999999",
+		"after=abc", "after=-1",
+		"limit=abc", "limit=0", "limit=-5", "limit=1.5", "limit=-99999999999999999999",
+	} {
+		name, _, _ := strings.Cut(query, "=")
+		for _, path := range []string{"/api/v1/history?", "/api/v1/evidence?"} {
+			response := apiGet(f.server, path+query, token)
+			var answer struct {
+				Error       string `json:"error"`
+				Description string `json:"error_description"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil {
+				t.Fatalf("%s%s: %d %v", path, query, response.Code, err)
+			}
+			if response.Code != http.StatusBadRequest || answer.Error != "invalid_request" || !strings.Contains(answer.Description, name+" value") {
+				t.Fatalf("%s%s: %d %+v", path, query, response.Code, answer)
+			}
+		}
+		if response := authGet(t, f.server, "/history/export?"+query, f.cookies); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), name+" value") {
+			t.Fatalf("download with %s: %d %s", query, response.Code, response.Body.String())
+		}
+		page := authGet(t, f.server, "/history?"+query, f.cookies)
+		message := flashText(t, page.Body.String(), "error")
+		if page.Code != http.StatusOK || !strings.Contains(message, "The "+name+" value must be") || !strings.Contains(message, "were ignored") || !strings.Contains(page.Body.String(), "history-batch-title") {
+			t.Fatalf("History page with %s: %d %q", query, page.Code, message)
+		}
+	}
+	// A client that sends several bad values learns about all of them.
+	if response := apiGet(f.server, "/api/v1/history?severity=critical&batch=abc", token); !strings.Contains(response.Body.String(), "severity value") || !strings.Contains(response.Body.String(), "batch value") {
+		t.Fatalf("two invalid values: %s", response.Body.String())
+	}
+	// url.URL.Query leaves out a value that it cannot decode, which would
+	// drop the filter without a trace.
+	for _, query := range []string{"severity=high%", "batch=5%zz", "limit=1;cursor=1", "resource=50%"} {
+		for _, response := range []*httptest.ResponseRecorder{
+			apiGet(f.server, "/api/v1/history?"+query, token),
+			apiGet(f.server, "/api/v1/evidence?"+query, token),
+			authGet(t, f.server, "/history/export?"+query, f.cookies),
+		} {
+			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "cannot be decoded") {
+				t.Fatalf("undecodable %s: %d %s", query, response.Code, response.Body.String())
+			}
+		}
+		page := authGet(t, f.server, "/history?"+query, f.cookies)
+		if message := flashText(t, page.Body.String(), "error"); page.Code != http.StatusOK || !strings.Contains(message, "cannot be decoded") {
+			t.Fatalf("History page with undecodable %s: %d %q", query, page.Code, message)
+		}
+	}
+	// Evidence pages only towards older batches, so it cannot honor "after".
+	for _, response := range []*httptest.ResponseRecorder{
+		apiGet(f.server, "/api/v1/evidence?after=1", token),
+		authGet(t, f.server, "/history/export?after=1", f.cookies),
+	} {
+		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "does not support the after value") {
+			t.Fatalf("evidence with after: %d %s", response.Code, response.Body.String())
+		}
+	}
+}
+
+// TestUsualHistoryQueryValuesStayValid keeps working clients working: severity
+// is not case-sensitive, 0 starts at the newest batch, empty values count as
+// absent, and a limit above the maximum is reduced to it.
+func TestUsualHistoryQueryValuesStayValid(t *testing.T) {
+	f := newAPIFixture(t, 2)
+	token := f.createToken(t, store.ScopeHistoryRead, store.ScopeEvidenceRead)
+	for _, test := range []struct {
+		query    string
+		severity string
+		limit    int
+		batches  int
+	}{
+		{query: "severity=Medium", severity: "medium", limit: 100, batches: 2},
+		{query: "severity=HIGH", severity: "high", limit: 100},
+		{query: "resource=50%25", limit: 100},
+		{query: "cursor=0", limit: 100, batches: 2},
+		{query: "after=0", limit: 100, batches: 2},
+		{query: "severity=&batch=&cursor=&after=&limit=&from=&to=", limit: 100, batches: 2},
+		{query: "limit=1", limit: 1, batches: 1},
+		{query: "limit=100", limit: 100, batches: 2},
+		{query: "limit=1000", limit: 100, batches: 2},
+		{query: "limit=99999999999999999999", limit: 100, batches: 2},
+	} {
+		response := apiGet(f.server, "/api/v1/evidence?"+test.query, token)
+		var pack store.EvidencePack
+		if err := json.Unmarshal(response.Body.Bytes(), &pack); err != nil {
+			t.Fatal(err)
+		}
+		if response.Code != http.StatusOK || pack.Filter.Severity != test.severity || pack.Filter.Limit != test.limit || len(pack.Batches) != test.batches {
+			t.Fatalf("evidence with %q: %d filter=%+v batches=%d", test.query, response.Code, pack.Filter, len(pack.Batches))
+		}
+		history := apiGet(f.server, "/api/v1/history?"+test.query, token)
+		if history.Code != http.StatusOK {
+			t.Fatalf("history with %q: %d %s", test.query, history.Code, history.Body.String())
+		}
+		if batches, _ := parseNDJSON(t, history.Body.String()); (len(batches) > 0) != (test.batches > 0) {
+			t.Fatalf("history with %q returned %d batches", test.query, len(batches))
+		}
+		page := authGet(t, f.server, "/history?"+test.query, f.cookies).Body.String()
+		if message := flashText(t, page, "error"); message != "" {
+			t.Fatalf("History page with %q: %q", test.query, message)
+		}
+	}
+}
+
+// TestFarFutureEndDateSelectsEveryBatch guards the common "no end date" value
+// 9999-12-31. Its exclusive bound would be in the year 10000 and match
+// nothing, so a signed pack would claim that no changes happened. The bound is
+// left out, and the signed filter does not name one that was not applied.
+func TestFarFutureEndDateSelectsEveryBatch(t *testing.T) {
+	f := newAPIFixture(t, 3)
+	token := f.createToken(t, store.ScopeHistoryRead, store.ScopeEvidenceRead)
+	for _, test := range []struct{ query, from, until string }{
+		{query: "to=9999-12-31"},
+		{query: "from=2020-01-01&to=9999-12-31", from: "2020-01-01T00:00:00Z"},
+		{query: "to=9999-12-30", until: "9999-12-31T00:00:00Z"},
+	} {
+		response := apiGet(f.server, "/api/v1/evidence?"+test.query, token)
+		if err := store.VerifyEvidencePack(response.Body.Bytes()); err != nil {
+			t.Fatalf("%s: %v", test.query, err)
+		}
+		var pack store.EvidencePack
+		if err := json.Unmarshal(response.Body.Bytes(), &pack); err != nil {
+			t.Fatal(err)
+		}
+		if len(pack.Batches) != f.batches || pack.Filter.From != test.from || pack.Filter.Until != test.until {
+			t.Fatalf("%s: %d of %d batches, filter=%+v", test.query, len(pack.Batches), f.batches, pack.Filter)
+		}
+		unfiltered, _ := parseNDJSON(t, apiGet(f.server, "/api/v1/history", token).Body.String())
+		ranged, _ := parseNDJSON(t, apiGet(f.server, "/api/v1/history?"+test.query, token).Body.String())
+		if len(ranged) == 0 || fmt.Sprint(batchIDs(ranged)) != fmt.Sprint(batchIDs(unfiltered)) {
+			t.Fatalf("%s: history returned %v, want %v", test.query, batchIDs(ranged), batchIDs(unfiltered))
+		}
+		page := authGet(t, f.server, "/history?"+test.query, f.cookies).Body.String()
+		if strings.Contains(page, "No changes match these filters") || flashText(t, page, "error") != "" {
+			t.Fatalf("%s: History page shows no changes", test.query)
 		}
 	}
 }

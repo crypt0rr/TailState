@@ -2,7 +2,9 @@ package web
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
@@ -91,5 +93,77 @@ func TestHistoryExportOffersNextPart(t *testing.T) {
 	}
 	if pack.Truncated || pack.Filter.Limit != 100 || len(pack.Batches) != 5 {
 		t.Fatalf("default export truncated=%t limit=%d batches=%d", pack.Truncated, pack.Filter.Limit, len(pack.Batches))
+	}
+}
+
+// TestEvidenceChainContinuesPastARefusedBatch checks that an export client
+// needs no guesswork when one batch is too large for a pack: the 413 answer
+// names the batch in the fields of the history page trailer, and continuing
+// from its next_cursor exports every other batch exactly once. The History
+// download names the same batch in its message.
+func TestEvidenceChainContinuesPastARefusedBatch(t *testing.T) {
+	f := newAPIFixture(t, 3)
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", "file:"+f.path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Leave the newest batch above and two batches below the oversized one.
+	var refused, others int64
+	if err := db.QueryRowContext(ctx, "SELECT MAX(id)-1, COUNT(*)-1 FROM event_batches").Scan(&refused, &others); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE events SET after_json=? WHERE batch_id=?", `"`+strings.Repeat("x", 6<<20)+`"`, refused); err != nil {
+		t.Fatal(err)
+	}
+	token := f.createToken(t, store.ScopeEvidenceRead)
+
+	var exported, named []int64
+	target := "/api/v1/evidence"
+	for parts := 1; target != ""; parts++ {
+		if parts > 10 {
+			t.Fatal("evidence chain did not end")
+		}
+		response := apiGet(f.server, target, token)
+		var answer struct {
+			Error          string  `json:"error"`
+			SkippedBatches []int64 `json:"skipped_batches"`
+			NextCursor     int64   `json:"next_cursor"`
+			Batches        []struct {
+				ID int64 `json:"id"`
+			} `json:"batches"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil {
+			t.Fatal(err)
+		}
+		switch response.Code {
+		case http.StatusOK:
+			if err := store.VerifyEvidencePack(response.Body.Bytes()); err != nil {
+				t.Fatalf("part %d does not verify: %v", parts, err)
+			}
+			for _, batch := range answer.Batches {
+				exported = append(exported, batch.ID)
+			}
+		case http.StatusRequestEntityTooLarge:
+			if answer.Error != "too_large" || !strings.Contains(response.Body.String(), fmt.Sprintf("Batch %d alone exceeds", refused)) || !strings.Contains(response.Body.String(), "only while its complete ledger payload fits") {
+				t.Fatalf("refusal=%s", response.Body.String())
+			}
+			named = append(named, answer.SkippedBatches...)
+		default:
+			t.Fatalf("part %d status=%d body=%s", parts, response.Code, response.Body.String())
+		}
+		target = ""
+		if answer.NextCursor > 0 {
+			target = "/api/v1/evidence?cursor=" + strconv.FormatInt(answer.NextCursor, 10)
+		}
+	}
+	if !slices.Equal(named, []int64{refused}) || int64(len(exported)) != others || slices.Contains(exported, refused) || len(slices.Compact(exported)) != len(exported) {
+		t.Fatalf("chain exported %v and named %v, want %d other batches and [%d]", exported, named, others, refused)
+	}
+
+	download := authGet(t, f.server, "/history/export?cursor="+strconv.FormatInt(refused+1, 10), f.cookies)
+	if download.Code != http.StatusRequestEntityTooLarge || !strings.Contains(download.Body.String(), fmt.Sprintf("batch %d alone exceeds", refused)) || !strings.Contains(download.Body.String(), fmt.Sprintf("enter %d as the next cursor", refused)) || !strings.Contains(download.Body.String(), "only while the batch's complete ledger payload fits") {
+		t.Fatalf("refused download status=%d body=%s", download.Code, download.Body.String())
 	}
 }

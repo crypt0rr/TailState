@@ -254,7 +254,7 @@ func (s *Store) AuditEvidenceLedger(ctx context.Context, options EvidenceAuditOp
 		if entry.BatchID <= 0 {
 			return result, evidenceAuditFailure(entry.Sequence, "batch reference", errors.New("batch ID must be positive"))
 		}
-		payload, _, payloadErr := evidenceLedgerPayload(ctx, s.db, entry.BatchID)
+		payload, payloadErr := evidenceAuditPayload(ctx, s.db, entry.BatchID)
 		if payloadErr != nil {
 			if errors.Is(payloadErr, sql.ErrNoRows) {
 				result.UnverifiableEntries++
@@ -389,6 +389,25 @@ func evidenceAuditHeads(ctx context.Context, db *sql.DB) (storedHead string, lat
 		return "", 0, "", err
 	}
 	return storedHead, latestSequence, observedHead, tx.Commit()
+}
+
+// evidenceAuditPayload rebuilds the canonical payload of one batch inside one
+// read transaction. Retention removes a batch and its events together, but
+// separate statements each see their own WAL snapshot, so a removal between
+// them produced a payload without events and a false tampering alarm. The
+// transaction covers one payload only, because an open reader keeps the WAL
+// from being checkpointed.
+func evidenceAuditPayload(ctx context.Context, db *sql.DB, batchID int64) ([]byte, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	payload, _, err := evidenceLedgerPayload(ctx, tx, batchID)
+	if err != nil {
+		return nil, err
+	}
+	return payload, tx.Commit()
 }
 
 type auditRowQueryer interface {

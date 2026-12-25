@@ -113,6 +113,7 @@ type pageData struct {
 	MuteRules                       []store.MuteRule
 	HistoryNextURL                  string
 	HistoryPrevURL                  string
+	HistorySkipped                  []historySkippedBatch
 	HistoryFrom, HistoryTo          string
 	HistoryExportURL                string
 	HistoryExportFields             []historyExportField

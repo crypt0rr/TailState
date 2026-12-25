@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -282,6 +284,9 @@ type apiPage struct {
 	TruncationReason string `json:"truncation_reason,omitempty"`
 	BytesRead        int64  `json:"bytes_read"`
 	ByteLimit        int64  `json:"byte_limit"`
+	// SkippedBatches names the matching batches that this page left out
+	// because each one alone is larger than the byte budget.
+	SkippedBatches []int64 `json:"skipped_batches,omitempty"`
 }
 
 // rawJSON passes a normalized snapshot through when it is valid JSON and
@@ -299,20 +304,21 @@ func rawJSON(value string) json.RawMessage {
 
 // apiHistory streams one bounded History page as NDJSON: one "batch" line
 // per change batch and a final "page" line with links to the adjacent older
-// ("next", cursor=) and newer ("prev", after=) pages. Filters (collector,
-// event_type, resource, severity, batch, from/to dates), paging, and the byte
-// budget are the History page's own.
+// ("next", cursor=) and newer ("prev", after=) pages. The links continue past
+// a batch that is too large for any page, which the trailer names. Filters
+// (collector, event_type, resource, severity, batch, from/to dates), paging,
+// and the byte budget are the History page's own.
 func (s *Server) apiHistory(w http.ResponseWriter, r *http.Request) {
 	if !s.apiAuthorize(w, r, store.ScopeHistoryRead) {
 		return
 	}
-	if !historyDatesValid(r) {
-		apiError(w, http.StatusBadRequest, "invalid_request", "Dates must use the YYYY-MM-DD format.")
+	if problems := historyQueryProblems(url.ParseQuery(r.URL.RawQuery)); len(problems) > 0 {
+		apiError(w, http.StatusBadRequest, "invalid_request", strings.Join(problems, " "))
 		return
 	}
 	filter := historyFilter(r)
-	if limit, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && limit > 0 {
-		filter.Limit = min(limit, 100)
+	if limit, ok := historyLimit(r.URL.Query().Get("limit")); ok {
+		filter.Limit = limit
 	}
 	page, err := s.store.ListHistory(r.Context(), filter)
 	if err != nil {
@@ -342,7 +348,7 @@ func (s *Server) apiHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	trailer := apiPage{Type: "page", Batches: len(page.Batches), HasNext: page.HasNext, Truncated: page.Truncated, TruncationReason: page.TruncationReason, BytesRead: page.BytesRead, ByteLimit: page.ByteLimit}
+	trailer := apiPage{Type: "page", Batches: len(page.Batches), HasNext: page.HasNext, Truncated: page.Truncated, TruncationReason: page.TruncationReason, BytesRead: page.BytesRead, ByteLimit: page.ByteLimit, SkippedBatches: page.SkippedBatches}
 	link := func(key string, value int64) string {
 		values := historyQuery(filter)
 		values.Set(key, strconv.FormatInt(value, 10))
@@ -370,14 +376,27 @@ func (s *Server) apiEvidence(w http.ResponseWriter, r *http.Request) {
 	if !s.apiAuthorize(w, r, store.ScopeEvidenceRead) {
 		return
 	}
-	if !historyDatesValid(r) {
-		apiError(w, http.StatusBadRequest, "invalid_request", "Dates must use the YYYY-MM-DD format.")
+	if problems := evidenceQueryProblems(url.ParseQuery(r.URL.RawQuery)); len(problems) > 0 {
+		apiError(w, http.StatusBadRequest, "invalid_request", strings.Join(problems, " "))
 		return
 	}
 	pack, err := s.store.ExportEvidencePack(r.Context(), evidenceExportFilter(r))
 	if err != nil {
-		if errors.Is(err, store.ErrEvidencePackTooLarge) {
-			apiError(w, http.StatusRequestEntityTooLarge, "too_large", "The evidence pack is too large; narrow the filters.")
+		var tooLarge *store.EvidenceBatchTooLargeError
+		if errors.As(err, &tooLarge) {
+			// The field names are those of the history page trailer, so a
+			// client continues past the batch in the same way.
+			writeJSON(w, http.StatusRequestEntityTooLarge, struct {
+				Error            string  `json:"error"`
+				ErrorDescription string  `json:"error_description"`
+				SkippedBatches   []int64 `json:"skipped_batches"`
+				NextCursor       int64   `json:"next_cursor"`
+			}{
+				Error:            "too_large",
+				ErrorDescription: fmt.Sprintf("Batch %d alone exceeds the evidence pack size limit. Pass next_cursor as cursor to export the older batches without it. Narrower filters can export part of it, but only while its complete ledger payload fits in a pack.", tooLarge.BatchID),
+				SkippedBatches:   []int64{tooLarge.BatchID},
+				NextCursor:       tooLarge.BatchID,
+			})
 			return
 		}
 		slog.Error("export evidence for API", "error", err)

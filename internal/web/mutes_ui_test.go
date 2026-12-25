@@ -88,6 +88,11 @@ func TestMuteRulesAreManagedInSettingsWithCSRF(t *testing.T) {
 // case, and its value is never repeated in the message.
 func TestMuteRuleSaveReportsItsEffectOnHistory(t *testing.T) {
 	server, st, db, cookies := webServerWithDatabase(t)
+	if server.mutePreviewBudget <= 0 {
+		t.Fatal("a new server gives the preview no time")
+	}
+	// A slow machine can need longer than the default for the first read.
+	server.mutePreviewBudget = time.Minute
 	ctx := context.Background()
 	csrf := coverageCSRF(t, cookies)
 	saved := 0

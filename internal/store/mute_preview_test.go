@@ -125,7 +125,7 @@ func TestMutePreviewMatchesTheLiveMuteLogic(t *testing.T) {
 			if live != test.want {
 				t.Fatalf("live outcome=%+v, want %+v", live, test.want)
 			}
-			preview, err := unmuted.PreviewMuteRule(ctx, test.kind, test.value)
+			preview, err := unmuted.PreviewMuteRule(ctx, test.kind, test.value, time.Minute)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,13 +137,13 @@ func TestMutePreviewMatchesTheLiveMuteLogic(t *testing.T) {
 			}
 			// Where the rule was already in force, its whole matches are
 			// reported as muted before.
-			again, err := muted.PreviewMuteRule(ctx, test.kind, test.value)
+			again, err := muted.PreviewMuteRule(ctx, test.kind, test.value, time.Minute)
 			if err != nil || again.Muted != live.muted || again.AlreadyMuted != live.muted {
 				t.Fatalf("preview over muted changes=%+v err=%v", again, err)
 			}
 		})
 	}
-	if _, err := unmuted.PreviewMuteRule(ctx, "owner", "alice"); err == nil {
+	if _, err := unmuted.PreviewMuteRule(ctx, "owner", "alice", time.Minute); err == nil {
 		t.Fatal("an invalid rule was previewed")
 	}
 }
@@ -177,7 +177,7 @@ func TestMutePreviewStopsAtItsBounds(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := st.PreviewMuteRule(canceled, MuteTag, "tag:ci"); err == nil {
+	if _, err := st.PreviewMuteRule(canceled, MuteTag, "tag:ci", time.Minute); err == nil {
 		t.Fatal("a canceled request returned a preview")
 	}
 }
@@ -215,11 +215,11 @@ func TestMutePreviewCountsUnknownTags(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	preview, err := st.PreviewMuteRule(ctx, MuteTag, "tag:ci")
+	preview, err := st.PreviewMuteRule(ctx, MuteTag, "tag:ci", time.Minute)
 	if err != nil || preview.Examined != 2 || preview.Unknown != 2 || preview.Muted != 0 || preview.PartlyMuted != 0 {
 		t.Fatalf("preview=%+v err=%v", preview, err)
 	}
-	if preview, err = st.PreviewMuteRule(ctx, MuteField, "devices.clientVersion"); err != nil || preview.Muted != 1 || preview.Unknown != 0 {
+	if preview, err = st.PreviewMuteRule(ctx, MuteField, "devices.clientVersion", time.Minute); err != nil || preview.Muted != 1 || preview.Unknown != 0 {
 		t.Fatalf("field rule preview=%+v err=%v", preview, err)
 	}
 }

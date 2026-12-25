@@ -9,12 +9,9 @@ import (
 	"github.com/crypt0rr/tailstate/internal/model"
 )
 
-// The bounds of a mute rule preview: how many of the newest recorded changes
-// it evaluates, and how long it may read them.
-const (
-	mutePreviewEvents = 1000
-	mutePreviewBudget = 2 * time.Second
-)
+// mutePreviewEvents is how many of the newest recorded changes a mute rule
+// preview evaluates.
+const mutePreviewEvents = 1000
 
 // MutePreview reports what one mute rule would have done to the changes
 // recorded in History.
@@ -45,9 +42,9 @@ type MutePreview struct {
 // PreviewMuteRule evaluates one mute rule, without any other rule, against the
 // newest recorded changes. It uses the evaluation that mutes new changes, so
 // the two cannot differ. It reads through the read-only pool and stops at a
-// fixed number of changes or amount of time.
-func (s *Store) PreviewMuteRule(ctx context.Context, kind, value string) (MutePreview, error) {
-	return s.previewMuteRule(ctx, kind, value, mutePreviewEvents, mutePreviewBudget)
+// fixed number of changes or when budget is spent.
+func (s *Store) PreviewMuteRule(ctx context.Context, kind, value string, budget time.Duration) (MutePreview, error) {
+	return s.previewMuteRule(ctx, kind, value, mutePreviewEvents, budget)
 }
 
 func (s *Store) previewMuteRule(ctx context.Context, kind, value string, limit int, budget time.Duration) (MutePreview, error) {

@@ -8,9 +8,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/crypt0rr/tailstate/internal/store"
 )
+
+// defaultMutePreviewBudget is how long saving a mute rule may take longer to
+// show its effect on History.
+const defaultMutePreviewBudget = 2 * time.Second
 
 // mutePost adds or removes a mute rule. Collector and field rules must name
 // a collector this release monitors. Like the destination forms, every
@@ -61,7 +66,7 @@ func (s *Server) mutePost(w http.ResponseWriter, r *http.Request) {
 // mutePreview describes what a saved mute rule would have done to the changes
 // in History. The rule is already stored, so a failure is only reported.
 func (s *Server) mutePreview(ctx context.Context, kind, value string) string {
-	preview, err := s.store.PreviewMuteRule(ctx, kind, value)
+	preview, err := s.store.PreviewMuteRule(ctx, kind, value, s.mutePreviewBudget)
 	if err != nil {
 		slog.Warn("preview mute rule", "error", err)
 		return "Its effect on the changes in History could not be determined."

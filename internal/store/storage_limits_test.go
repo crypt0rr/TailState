@@ -342,6 +342,66 @@ func TestBoundedSnapshotsRetainHashAndTruncationMetadata(t *testing.T) {
 	}
 }
 
+// TestEvidenceVerifiesAfterRepeatedOversizedChanges stores a value above the
+// snapshot limit, changes it twice, and removes it. From the second change on,
+// the previous snapshot is itself a truncation marker. A genuine pack must
+// still verify, and History must report the size and hash of the original
+// value, also for rows whose own columns describe the marker.
+func TestEvidenceVerifiesAfterRepeatedOversizedChanges(t *testing.T) {
+	ctx := context.Background()
+	st, generation := configuredCoverageStore(t)
+	limits := DefaultStorageLimits()
+	limits.SnapshotBytes, limits.EventValueBytes = 2048, 2048
+	if err := st.SetStorageLimits(limits); err != nil {
+		t.Fatal(err)
+	}
+	poll := func(resources ...model.Resource) {
+		t.Helper()
+		if _, err := testApplyBatch(st, ctx, generation, []model.Collected{{Collector: "devices", Resources: resources}}, notify.TextDigest("poll")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oversized := func(length int) model.Resource {
+		return model.Resource{ID: "device-1", Type: "device", Name: "server", Data: map[string]any{"hostname": strings.Repeat("x", length)}}
+	}
+	poll(oversized(10))
+	for _, length := range []int{3000, 4000, 5000} {
+		poll(oversized(length))
+	}
+	// A resource is removed only after two consecutive polls without it.
+	poll()
+	poll()
+	// Earlier releases recorded the marker's own size for these rows.
+	result, err := st.db.ExecContext(ctx, `UPDATE events SET before_bytes=length(before_json),before_truncated=0 WHERE instr(CAST(before_json AS TEXT),'"_tailstate"')>0`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := result.RowsAffected(); err != nil || rows != 3 {
+		t.Fatalf("events with a truncated previous snapshot=%d err=%v, want 3", rows, err)
+	}
+
+	page, err := st.ListHistory(ctx, HistoryFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Batches) != 4 || page.Batches[0].Events[0].EventType != "removed" {
+		t.Fatalf("history=%#v", page.Batches)
+	}
+	for index, batch := range page.Batches[:3] {
+		event, previous := batch.Events[0], page.Batches[index+1].Events[0]
+		if !event.BeforeTruncated || event.BeforeBytes < 3000 || event.BeforeBytes != previous.AfterBytes || event.BeforeHash != previous.AfterHash {
+			t.Fatalf("batch %d before=%d/%s/%t, want the original value %d/%s", batch.ID, event.BeforeBytes, event.BeforeHash, event.BeforeTruncated, previous.AfterBytes, previous.AfterHash)
+		}
+	}
+	pack, err := st.ExportEvidencePack(ctx, HistoryFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyEvidencePack(pack); err != nil {
+		t.Fatalf("evidence pack after repeated oversized changes: %v", err)
+	}
+}
+
 func TestHistoryPageReportsByteBudget(t *testing.T) {
 	ctx := context.Background()
 	st, generation := configuredCoverageStore(t)

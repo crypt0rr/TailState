@@ -353,23 +353,19 @@ func (s *Store) loadHistoryBatch(ctx context.Context, batch HistoryBatch, filter
 		event.ChangedBy = ChangedBy(event.Attribution, batch.AttributionStatus)
 		event.BeforeTruncated = beforeTruncated == 1
 		event.AfterTruncated = afterTruncated == 1
+		// A marker describes the original value, so it always wins over the
+		// row's own columns. When the previous snapshot was already a marker,
+		// those columns describe the marker, and an evidence pack that repeats
+		// them does not verify.
 		if marker, ok := parseTruncationMarker(beforeRaw); ok {
 			event.BeforeTruncated = true
-			if event.BeforeHash == "" {
-				event.BeforeHash = marker.TailState.SHA256
-			}
-			if event.BeforeBytes == 0 {
-				event.BeforeBytes = marker.TailState.Bytes
-			}
+			event.BeforeHash = marker.TailState.SHA256
+			event.BeforeBytes = marker.TailState.Bytes
 		}
 		if marker, ok := parseTruncationMarker(afterRaw); ok {
 			event.AfterTruncated = true
-			if event.AfterHash == "" {
-				event.AfterHash = marker.TailState.SHA256
-			}
-			if event.AfterBytes == 0 {
-				event.AfterBytes = marker.TailState.Bytes
-			}
+			event.AfterHash = marker.TailState.SHA256
+			event.AfterBytes = marker.TailState.Bytes
 		}
 		if event.BeforeBytes == 0 && len(beforeRaw) > 0 {
 			event.BeforeBytes = int64(len(beforeRaw))

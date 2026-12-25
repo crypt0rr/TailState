@@ -393,7 +393,7 @@ func (s *Server) apiEvidence(w http.ResponseWriter, r *http.Request) {
 				NextCursor       int64   `json:"next_cursor"`
 			}{
 				Error:            "too_large",
-				ErrorDescription: fmt.Sprintf("Batch %d alone exceeds the evidence pack size limit. Pass next_cursor as cursor to export the older batches without it, or narrow the filters to export part of it.", tooLarge.BatchID),
+				ErrorDescription: fmt.Sprintf("Batch %d alone exceeds the evidence pack size limit. Pass next_cursor as cursor to export the older batches without it. Narrower filters can export part of it, but only while its complete ledger payload fits in a pack.", tooLarge.BatchID),
 				SkippedBatches:   []int64{tooLarge.BatchID},
 				NextCursor:       tooLarge.BatchID,
 			})

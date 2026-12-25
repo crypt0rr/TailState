@@ -146,7 +146,7 @@ func TestEvidenceChainContinuesPastARefusedBatch(t *testing.T) {
 				exported = append(exported, batch.ID)
 			}
 		case http.StatusRequestEntityTooLarge:
-			if answer.Error != "too_large" || !strings.Contains(response.Body.String(), fmt.Sprintf("Batch %d alone exceeds", refused)) {
+			if answer.Error != "too_large" || !strings.Contains(response.Body.String(), fmt.Sprintf("Batch %d alone exceeds", refused)) || !strings.Contains(response.Body.String(), "only while its complete ledger payload fits") {
 				t.Fatalf("refusal=%s", response.Body.String())
 			}
 			named = append(named, answer.SkippedBatches...)
@@ -163,7 +163,7 @@ func TestEvidenceChainContinuesPastARefusedBatch(t *testing.T) {
 	}
 
 	download := authGet(t, f.server, "/history/export?cursor="+strconv.FormatInt(refused+1, 10), f.cookies)
-	if download.Code != http.StatusRequestEntityTooLarge || !strings.Contains(download.Body.String(), fmt.Sprintf("batch %d alone exceeds", refused)) || !strings.Contains(download.Body.String(), fmt.Sprintf("enter %d as the next cursor", refused)) {
+	if download.Code != http.StatusRequestEntityTooLarge || !strings.Contains(download.Body.String(), fmt.Sprintf("batch %d alone exceeds", refused)) || !strings.Contains(download.Body.String(), fmt.Sprintf("enter %d as the next cursor", refused)) || !strings.Contains(download.Body.String(), "only while the batch's complete ledger payload fits") {
 		t.Fatalf("refused download status=%d body=%s", download.Code, download.Body.String())
 	}
 }

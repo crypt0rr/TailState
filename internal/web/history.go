@@ -62,7 +62,7 @@ func (s *Server) historyExport(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var tooLarge *store.EvidenceBatchTooLargeError
 		if errors.As(err, &tooLarge) {
-			http.Error(w, fmt.Sprintf("history export is too large: batch %[1]d alone exceeds the evidence pack size limit. To export the older batches without it, enter %[1]d as the next cursor under \"Download next part\" on the History page. To export part of batch %[1]d, narrow the filters, for example to one collector or resource.", tooLarge.BatchID), http.StatusRequestEntityTooLarge)
+			http.Error(w, fmt.Sprintf("history export is too large: batch %[1]d alone exceeds the evidence pack size limit. To export the older batches without it, enter %[1]d as the next cursor under \"Download next part\" on the History page. To export part of batch %[1]d, narrow the filters, for example to one collector or resource; this helps only while the batch's complete ledger payload fits in a pack.", tooLarge.BatchID), http.StatusRequestEntityTooLarge)
 			return
 		}
 		http.Error(w, "export history", http.StatusInternalServerError)

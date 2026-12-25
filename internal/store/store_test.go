@@ -1588,11 +1588,38 @@ func TestMassRemovalGuardPreservesSnapshots(t *testing.T) {
 	}
 }
 
-// TestBatchReportsHealthTransitionsOnce covers the store side of R-056 and
-// R-070: ApplyBatch reports a baselined collector confirmed unsupported and
-// an engaged mass-removal guard once per episode, never a never-baselined
-// unsupported collector, and keeps the guard's attribution start only for
-// its own generation until the removals are recorded.
+// queuedNotices renders the queued messages with an ID above after, oldest
+// first, and returns the highest queued ID.
+func queuedNotices(t *testing.T, st *Store, after int64) ([]string, int64) {
+	t.Helper()
+	rows, err := st.db.Query("SELECT id,payload_format,payload FROM outbox WHERE id>? ORDER BY id", after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var notices []string
+	for rows.Next() {
+		var format, stored string
+		if err := rows.Scan(&after, &format, &stored); err != nil {
+			t.Fatal(err)
+		}
+		notice, err := notify.Prepare(format, stored, "generic://notify.example", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		notices = append(notices, notice)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return notices, after
+}
+
+// TestBatchReportsHealthTransitionsOnce covers the store side of these notices:
+// ApplyBatch queues one for a baselined collector confirmed unsupported and for
+// an engaged mass-removal guard once per episode, never for a never-baselined
+// unsupported collector, and keeps the guard's attribution start only for its
+// own generation until the removals are recorded.
 func TestBatchReportsHealthTransitionsOnce(t *testing.T) {
 	ctx := context.Background()
 	st := testStore(t)
@@ -1600,13 +1627,20 @@ func TestBatchReportsHealthTransitionsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	apply := func(results ...model.Collected) []notify.CollectorHealth {
+	var lastQueued int64
+	apply := func(results ...model.Collected) []string {
 		t.Helper()
 		batch, err := st.ApplyBatchWithBatch(ctx, generation, results, notify.TextDigest("batch"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		return batch.Unhealthy
+		var queued []string
+		queued, lastQueued = queuedNotices(t, st, lastQueued)
+		if batch.ID > 0 && len(queued) > 0 {
+			// The batch recorded changes, so its digest is queued first.
+			queued = queued[1:]
+		}
+		return queued
 	}
 	unsupported := func(collector, reason string) model.Collected {
 		return model.Collected{Collector: collector, Unsupported: true, UnsupportedReason: reason}
@@ -1621,25 +1655,25 @@ func TestBatchReportsHealthTransitionsOnce(t *testing.T) {
 	}
 	policy := model.Collected{Collector: "policy", Resources: []model.Resource{{ID: "policy", Type: "policy", Name: "policy", Data: map[string]any{"acls": []any{}}}}}
 	if got := apply(devices(5), policy, unsupported("webhooks", "unsupported (insufficient OAuth scope or plan: HTTP 403)")); len(got) != 0 {
-		t.Fatalf("baseline with a never-baselined unsupported collector reported %+v", got)
+		t.Fatalf("baseline with a never-baselined unsupported collector reported %q", got)
 	}
 	if got := apply(unsupported("policy", "")); len(got) != 0 {
-		t.Fatalf("first unsupported response reported %+v", got)
+		t.Fatalf("first unsupported response reported %q", got)
 	}
 	got := apply(unsupported("policy", ""))
-	if len(got) != 1 || got[0].Collector != "policy" || got[0].Reason != "unsupported" || !strings.HasPrefix(got[0].Detail, "HTTP 403/404 on two consecutive polls") {
-		t.Fatalf("confirmed unsupported collector reported %+v", got)
+	if len(got) != 1 || !strings.Contains(got[0], "collector unhealthy") || !strings.Contains(got[0], "`policy`: unsupported (HTTP 403/404 on two consecutive polls") {
+		t.Fatalf("confirmed unsupported collector reported %q", got)
 	}
 	if got := apply(unsupported("policy", "")); len(got) != 0 {
-		t.Fatalf("a demoted collector was reported again: %+v", got)
+		t.Fatalf("a demoted collector was reported again: %q", got)
 	}
 	if detail := demotionDetail("unsupported (not available for this tailnet: HTTP 404)"); !strings.HasPrefix(detail, "not available for this tailnet: HTTP 404 on") {
 		t.Fatalf("demotion detail=%q", detail)
 	}
 
 	got = apply(devices(1))
-	if len(got) != 1 || got[0].Collector != "devices" || got[0].Reason != "possible mass removal" || !strings.HasPrefix(got[0].Detail, "4 of 5 resources missing") {
-		t.Fatalf("engaged guard reported %+v", got)
+	if len(got) != 1 || !strings.Contains(got[0], "`devices`: possible mass removal (4 of 5 resources missing") {
+		t.Fatalf("engaged guard reported %q", got)
 	}
 	since, err := removalGuardSince(ctx, st.db, generation, "devices")
 	if err != nil || since.IsZero() {
@@ -1649,7 +1683,7 @@ func TestBatchReportsHealthTransitionsOnce(t *testing.T) {
 		t.Fatalf("another generation read the guard start %v (%v)", other, err)
 	}
 	if got := apply(devices(1)); len(got) != 0 {
-		t.Fatalf("the second guarded poll reported %+v", got)
+		t.Fatalf("the second guarded poll reported %q", got)
 	}
 	apply(devices(1))
 	if since, _ := removalGuardSince(ctx, st.db, generation, "devices"); since.IsZero() {

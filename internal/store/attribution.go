@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/crypt0rr/tailstate/internal/model"
+	"github.com/crypt0rr/tailstate/internal/notify"
 )
 
 // Attribution lookup outcomes recorded on each change batch.
@@ -67,6 +68,9 @@ type BatchOptions struct {
 	// one poll after the resource first went missing. Use the polling
 	// interval of the affected collectors.
 	RemovalLookback time.Duration
+	// Messages identifies the instance in the collector health notices that
+	// the batch queues.
+	Messages notify.Context
 }
 
 // attributionShown reports whether a batch status renders "Changed by":

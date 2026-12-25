@@ -79,7 +79,8 @@ func (s *Store) ApplyBatchWithBatch(ctx context.Context, generation int64, resul
 // the write transaction, then, inside it, each collector's result
 // (unsupported handling, snapshot upserts, missing-resource reconciliation,
 // and collector state), the change batch with its events, digest, and
-// ledger entry, and the baseline transition.
+// ledger entry, the baseline transition, and the notices of the collectors
+// whose health changed.
 func (s *Store) ApplyBatchWithOptions(ctx context.Context, generation int64, results []model.Collected, digest notify.DigestFunc, options BatchOptions, triggerIDs ...int64) (batchResult ChangeBatchResult, err error) {
 	defer func() { err = storageWriteError(err) }()
 	triggerIDs = uniquePositiveIDs(triggerIDs)
@@ -133,11 +134,13 @@ func (s *Store) ApplyBatchWithOptions(ctx context.Context, generation int64, res
 	if err := apply.markBaselineReady(); err != nil {
 		return ChangeBatchResult{}, err
 	}
+	if err := apply.queueHealthNotices(options.Messages); err != nil {
+		return ChangeBatchResult{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return ChangeBatchResult{}, err
 	}
 	s.publishTruncations(apply)
-	result.Unhealthy = apply.unhealthy
 	return result, nil
 }
 
@@ -179,9 +182,10 @@ type batchApply struct {
 	changes     []model.Change
 	recorded    []recordedChange
 	truncations []truncationLog
-	// unhealthy are the health transitions decided in the batch, reported
-	// to the caller for one grouped notification.
+	// unhealthy and recovered are the health transitions decided in the
+	// batch, each queued as one grouped notice.
 	unhealthy []notify.CollectorHealth
+	recovered []string
 
 	snapshotTruncations, eventTruncations, oversizedWrites uint64
 }
@@ -270,10 +274,14 @@ func demotionDetail(reason string) string {
 // resources, reconciles the stored resources the response omitted, and
 // records the collector's state.
 func (a *batchApply) collector(result model.Collected, canonical []canonicalResource) error {
-	var baseline int
-	stateErr := a.tx.QueryRowContext(a.ctx, "SELECT baseline FROM collector_state WHERE generation=? AND collector=?", a.generation, result.Collector).Scan(&baseline)
+	var baseline, notified int
+	stateErr := a.tx.QueryRowContext(a.ctx, "SELECT baseline,unhealthy_notified FROM collector_state WHERE generation=? AND collector=?", a.generation, result.Collector).Scan(&baseline, &notified)
 	if stateErr != nil && !errors.Is(stateErr, sql.ErrNoRows) {
 		return stateErr
+	}
+	if notified == 1 && !result.Partial {
+		// A complete response clears the notified flag below.
+		a.recovered = append(a.recovered, result.Collector)
 	}
 	absorbSharedUsers, err := a.sharedUsersAbsorption(result, baseline)
 	if err != nil {
@@ -791,6 +799,22 @@ func (a *batchApply) markBaselineReady() error {
 	return nil
 }
 
+// queueHealthNotices queues the collectors that recovered and those that became
+// unhealthy in the batch, one grouped notice each. The batch commits them
+// together with the flags that keep them from being reported again, so a process
+// that dies at any moment leaves both or neither.
+func (a *batchApply) queueHealthNotices(messages notify.Context) error {
+	if len(a.recovered) > 0 {
+		if err := enqueueMessageTx(a.ctx, a.tx, messages.CollectorsRecovered(a.recovered, a.now), a.now); err != nil {
+			return err
+		}
+	}
+	if len(a.unhealthy) > 0 {
+		return enqueueMessageTx(a.ctx, a.tx, messages.CollectorsUnhealthy(a.unhealthy, a.now), a.now)
+	}
+	return nil
+}
+
 // publishTruncations adds a committed batch's truncations to the storage
 // counters and logs each one.
 func (s *Store) publishTruncations(a *batchApply) {
@@ -853,11 +877,7 @@ func (s *Store) RecordCollectorHealth(ctx context.Context, generation int64, fai
 	}
 	if len(reported) > 0 {
 		now := time.Now()
-		payloadFormat, payload, err := notify.EncodePayload(messages.CollectorsUnhealthy(reported, now))
-		if err != nil {
-			return err
-		}
-		if err := enqueueOutboxTx(ctx, tx, payloadFormat, payload, formatTimestamp(now), 0); err != nil {
+		if err := enqueueMessageTx(ctx, tx, messages.CollectorsUnhealthy(reported, now), now); err != nil {
 			return err
 		}
 	}
@@ -928,7 +948,8 @@ func (s *Store) RecordCollectorFailure(ctx context.Context, generation int64, co
 }
 
 // CollectorWasUnhealthyWithError reports the persisted unhealthy notification
-// state without hiding database failures from the scheduler.
+// state without hiding database failures. The poll does not need it: the batch
+// reads and clears the state in its own transaction.
 func (s *Store) CollectorWasUnhealthyWithError(ctx context.Context, generation int64, collector string) (bool, error) {
 	var notified int
 	err := s.db.QueryRowContext(ctx, "SELECT unhealthy_notified FROM collector_state WHERE generation=? AND collector=?", generation, collector).Scan(&notified)

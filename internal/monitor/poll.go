@@ -78,7 +78,6 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 	}
 	measurements := make([]measurement, 0, len(collectors))
 	var failures []store.CollectorFailure
-	var recovered []string
 	for _, collector := range collectors {
 		if ctx.Err() != nil {
 			// Shutdown has begun. Asking the remaining collectors would only
@@ -95,10 +94,6 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 			if !due {
 				continue
 			}
-		}
-		wasUnhealthy, unhealthyErr := e.store.CollectorWasUnhealthyWithError(ctx, settings.Generation, collector)
-		if unhealthyErr != nil {
-			slog.Error("read collector health", "collector", collector, "error", unhealthyErr)
 		}
 		pollCtx := ctx
 		cancel := func() {}
@@ -148,8 +143,6 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 			safeError := tailscale.SafeError(err)
 			failures = append(failures, store.CollectorFailure{Collector: collector, Reason: tailscale.FailureCategory(err), Message: safeError})
 			slog.Warn("collector failed", "collector", collector, "error", safeError)
-		} else if wasUnhealthy {
-			recovered = append(recovered, collector)
 		}
 		// A partial result with resources is applied by ApplyBatch below, so it
 		// reconciles the trigger. The aggregate success stays false for it, and
@@ -179,18 +172,9 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 		outcome.success = success
 		return outcome
 	}
-	batch, err := e.store.ApplyBatchWithOptions(ctx, settings.Generation, results, messages.Digest, e.batchOptions(ctx, client, settings, polled), triggerIDs...)
-	// A recovery is announced only once its results are stored. A batch that was
-	// not stored, because the settings generation changed, announces nothing.
-	if err == nil && batch.Generation != 0 && len(recovered) > 0 {
-		e.queueHealthNotice(ctx, "recovered", messages.CollectorsRecovered(recovered, time.Now()))
-	}
-	// Unhealthy transitions decided while applying the batch (a baselined
-	// collector confirmed unsupported, an engaged mass-removal guard) are queued
-	// after the batch that committed them, as their own grouped message.
-	if len(batch.Unhealthy) > 0 {
-		e.queueHealthNotice(ctx, "unhealthy", messages.CollectorsUnhealthy(batch.Unhealthy, time.Now()))
-	}
+	options := e.batchOptions(ctx, client, settings, polled)
+	options.Messages = messages
+	batch, err := e.store.ApplyBatchWithOptions(ctx, settings.Generation, results, messages.Digest, options, triggerIDs...)
 	if err != nil {
 		slog.Error("apply collected inventory", "error", err)
 		if retryErr := e.store.SetNextPollErr(ctx, settings.Generation, polled, time.Now().Add(collectorRetryInterval)); retryErr != nil {
@@ -263,15 +247,5 @@ func (e *Engine) recordCollectorFailures(ctx context.Context, generation int64, 
 	defer cancel()
 	if err := e.store.RecordCollectorHealth(bookkeepingCtx, generation, failures, messages); err != nil {
 		slog.Error("record collector failures", "collectors", len(failures), "error", err)
-	}
-}
-
-// queueHealthNotice queues a health notice after the batch that decided it has
-// been committed, on a context detached from the poll like recordCollectorFailures.
-func (e *Engine) queueHealthNotice(ctx context.Context, kind string, message notify.Message) {
-	bookkeepingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), healthBookkeepingTimeout)
-	defer cancel()
-	if err := e.store.EnqueueMessage(bookkeepingCtx, message); err != nil {
-		slog.Error("enqueue collector health notification", "notice", kind, "error", err)
 	}
 }

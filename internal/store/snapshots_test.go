@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -255,5 +256,97 @@ func TestRecordCollectorHealthRollsBackWithNotice(t *testing.T) {
 	}
 	if rows := outboxRowCount(t, st); rows == 0 {
 		t.Fatal("retried failure queued no unhealthy notice")
+	}
+}
+
+// refuseOutbox makes every notification insert fail until accept is called.
+func refuseOutbox(t *testing.T, st *Store) (accept func()) {
+	t.Helper()
+	if _, err := st.db.Exec("CREATE TRIGGER refuse_outbox BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'refused'); END"); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if _, err := st.db.Exec("DROP TRIGGER refuse_outbox"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestBatchCommitsHealthNoticeWithItsFlag is the guarantee that a stop right
+// after the commit of a batch cannot lose a one-time health notice: the batch
+// stores the notice together with the state that keeps it from being sent
+// again. When the notice cannot be stored neither is the state, so the next
+// poll decides and reports the same transition, once.
+func TestBatchCommitsHealthNoticeWithItsFlag(t *testing.T) {
+	ctx := context.Background()
+	devices := func(count int) model.Collected {
+		result := model.Collected{Collector: "devices"}
+		for i := range count {
+			id := fmt.Sprintf("device-%d", i)
+			result.Resources = append(result.Resources, model.Resource{ID: id, Type: "device", Name: id, Data: map[string]any{"hostname": id}})
+		}
+		return result
+	}
+	unsupported := model.Collected{Collector: "devices", Unsupported: true, UnsupportedReason: "unsupported (not available for this tailnet: HTTP 404)"}
+	for _, test := range []struct {
+		name   string
+		before []model.Collected
+		result model.Collected
+		notice string
+	}{
+		{"confirmed unsupported", []model.Collected{devices(4), unsupported}, unsupported, "`devices`: unsupported (not available"},
+		{"mass removal guard", []model.Collected{devices(4)}, devices(1), "`devices`: possible mass removal (3 of 4"},
+		{"recovery", []model.Collected{devices(4), unsupported, unsupported}, devices(4), "collector recovered · lab (example.com)"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st := testStore(t)
+			generation, err := st.SaveSettings(ctx, settings())
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := BatchOptions{Messages: notify.Context{Label: "lab", Tailnet: "example.com"}}
+			apply := func(result model.Collected) error {
+				_, err := st.ApplyBatchWithOptions(ctx, generation, []model.Collected{result}, notify.TextDigest("batch"), options)
+				return err
+			}
+			state := func() string {
+				t.Helper()
+				var supported, failures, notified int
+				var lastError string
+				if err := st.db.QueryRow("SELECT supported,failure_count,unhealthy_notified,last_error FROM collector_state WHERE collector='devices'").Scan(&supported, &failures, &notified, &lastError); err != nil {
+					t.Fatal(err)
+				}
+				return fmt.Sprintf("supported=%d failures=%d notified=%d error=%q", supported, failures, notified, lastError)
+			}
+			for _, result := range test.before {
+				if err := apply(result); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, queued := queuedNotices(t, st, 0)
+			previous := state()
+
+			accept := refuseOutbox(t, st)
+			if err := apply(test.result); err == nil {
+				t.Fatal("a batch whose notice was refused was stored")
+			}
+			if got := state(); got != previous {
+				t.Fatalf("refused notice left %s, want %s", got, previous)
+			}
+			accept()
+			if err := apply(test.result); err != nil {
+				t.Fatal(err)
+			}
+			if notices, _ := queuedNotices(t, st, queued); len(notices) != 1 || !strings.Contains(notices[0], test.notice) {
+				t.Fatalf("the stored batch queued %q, want one notice with %q", notices, test.notice)
+			}
+			if err := apply(test.result); err != nil {
+				t.Fatal(err)
+			}
+			if notices, _ := queuedNotices(t, st, queued); len(notices) != 1 {
+				t.Fatalf("the notice was repeated: %q", notices)
+			}
+		})
 	}
 }

@@ -19,7 +19,7 @@ import (
 const (
 	MuteCollector = "collector" // every change of one collector
 	MuteField     = "field"     // one field path of one collector, e.g. devices.clientVersion
-	MuteTag       = "tag"       // every change of a resource carrying a tag, e.g. tag:ci
+	MuteTag       = "tag"       // changes of a resource carrying a tag, e.g. tag:ci (see evaluate)
 	MuteResource  = "resource"  // one resource, by ID or exact name
 )
 
@@ -219,7 +219,13 @@ func (m muteSet) fieldMuted(collector, field string) bool {
 
 // evaluate returns whether a change is muted as a whole and, for a change
 // that is only partly muted, the change with its muted fields removed (used
-// for the digest only; History keeps every field).
+// for the digest only; History keeps every field). before and after are the
+// snapshots that carry the resource's tags: the change's own, or the device's
+// for a device_details change (see batchApply.tagSource).
+//
+// A tag rule mutes only the posture fields of a device_details change. A
+// device share grants access from outside the tailnet, so a rule meant for
+// noise on tagged devices never hides one.
 func (m muteSet) evaluate(change model.Change, before, after []byte) (bool, model.Change) {
 	if m.empty() {
 		return false, change
@@ -233,17 +239,19 @@ func (m muteSet) evaluate(change model.Change, before, after []byte) (bool, mode
 	if _, muted := m.resources[strings.ToLower(change.Name)]; muted && change.Name != "" {
 		return true, change
 	}
-	if len(m.tags) > 0 && m.tagMuted(change, before, after) {
+	tagged := len(m.tags) > 0 && m.tagMuted(change, before, after)
+	if tagged && change.Collector != "device_details" {
 		return true, change
 	}
-	if change.Kind != "changed" || len(change.Fields) == 0 || len(m.fields[change.Collector]) == 0 {
+	if change.Kind != "changed" || len(change.Fields) == 0 || (!tagged && len(m.fields[change.Collector]) == 0) {
 		return false, change
 	}
 	kept := make([]model.FieldChange, 0, len(change.Fields))
 	for _, field := range change.Fields {
-		if !m.fieldMuted(change.Collector, field.Field) {
-			kept = append(kept, field)
+		if m.fieldMuted(change.Collector, field.Field) || (tagged && strings.EqualFold(model.FieldRoot(field.Field), "postureAttributes")) {
+			continue
 		}
+		kept = append(kept, field)
 	}
 	if len(kept) == 0 && !change.FieldsTruncated {
 		return true, change

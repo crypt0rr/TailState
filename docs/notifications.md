@@ -474,15 +474,22 @@ Predictable noise is reduced in the digest without losing the audit trail:
   protected; adding one asks for the current administrator password, see
   [Step-up](security.md#step-up-for-persistence-granting-actions)). A rule
   mutes a collector (`dns`), one field path of a collector
-  (`devices.clientVersion`, which also covers nested paths below it, and
-  `device_details.deviceInvites`, which covers every invite such as
-  `deviceInvites[5861427050514914].tailnetId`), every
+  (`devices.clientVersion`, which also covers nested paths below it,
+  `device_details.postureAttributes.attributes.custom:tier` for one posture
+  attribute, and `device_details.deviceInvites`, which covers every invite
+  such as `deviceInvites[5861427050514914].tailnetId`), every
   device carrying a tag (`tag:ci`), or one resource by ID or exact name. A tag
   rule silences noise on tagged devices, never the act of tagging: a device
   created or removed while carrying the tag is muted, but a changed device is
   muted only when it carries the tag both before and after the change and its
   tags did not change, so re-tagging a device out of `tag:ci` or into it is
-  always notified. Muted changes are still recorded in History
+  always notified. A tag rule also mutes posture attribute changes of a tagged
+  device, judged by the device's latest recorded tags. It never mutes a
+  [device share](#device-shares), which gives someone outside the tailnet
+  access to the device: when one change touches both, only the share is
+  notified. To mute shares, add a `device_details.deviceInvites` field rule. A
+  tag rule does not cover auth keys that create devices with the tag. Muted
+  changes are still recorded in History
   and in the signed evidence ledger, flagged `muted` in the History page and in
   evidence exports, but are left out of digests; the digest states how many
   muted changes it omitted, and a batch of only muted changes sends nothing. A

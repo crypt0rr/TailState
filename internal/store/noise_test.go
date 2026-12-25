@@ -341,6 +341,12 @@ func TestMuteSetPartialFieldsAndTruncation(t *testing.T) {
 	if muted, _ := set.evaluate(unseen, []byte(`{"tags":["tag:ci","tag:prod"]}`), []byte(`{"tags":["TAG:PROD","tag:ci"]}`)); !muted {
 		t.Fatal("a device keeping its muted tag was not muted")
 	}
+	// Device details that were cut at the field limit can hide a share.
+	details := model.Change{Kind: "changed", Collector: "device_details", Fields: []model.FieldChange{{Field: "postureAttributes.attributes.custom:tier"}}, FieldsTruncated: true, TotalFields: 30}
+	tagged := []byte(`{"tags":["tag:ci"]}`)
+	if muted, _ := set.evaluate(details, tagged, tagged); muted {
+		t.Fatal("device details with unseen truncated fields were muted entirely by a tag rule")
+	}
 	if muted, _ := newMuteSet(nil).evaluate(change, nil, nil); muted {
 		t.Fatal("empty rule set muted a change")
 	}

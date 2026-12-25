@@ -5,20 +5,23 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/crypt0rr/tailstate/internal/diagnostics"
 	"github.com/crypt0rr/tailstate/internal/monitor"
 	"github.com/crypt0rr/tailstate/internal/store"
 )
 
 // TestUnstoredPollResultsAreVisibleToOperators lets a running engine poll a
-// tailnet while the database refuses the results. The readiness probe, the
-// metrics, the status page, and the API must all show it, without database
-// error text, and return to normal after the next poll that is stored. The
-// engine's polls are requested here, so the test does not wait for a timer.
+// tailnet while the database refuses the results and the state of the
+// collectors, so only the engine knows. The readiness probe, the metrics, the
+// status page, the API, and the Settings diagnostics must all show it, without
+// database error text, and return to normal after the next poll that is stored.
+// The engine's polls are requested here, so the test does not wait for a timer.
 func TestUnstoredPollResultsAreVisibleToOperators(t *testing.T) {
 	var username atomic.Value
 	username.Store("alice")
@@ -70,6 +73,11 @@ func TestUnstoredPollResultsAreVisibleToOperators(t *testing.T) {
 		t.Helper()
 		waitFor(t, time.Minute, func() bool { _, body := ready(); return body.Status == want })
 	}
+	degradedFinding := func() bool {
+		return slices.ContainsFunc(server.diagnosticReport(ctx, nil).Findings, func(finding diagnostics.Finding) bool {
+			return finding.Code == "baseline_degraded"
+		})
+	}
 	waitForStatus("ready")
 	if got := metricSample(t, scrapeMetrics(t, server).Body.String(), "tailstate_poll_apply_failures_total"); got != 0 {
 		t.Fatalf("apply failures before the fault=%v", got)
@@ -80,8 +88,10 @@ func TestUnstoredPollResultsAreVisibleToOperators(t *testing.T) {
 	}
 
 	const databaseError = "snapshots: secret-value-7c1 was refused"
-	if _, err := db.Exec("CREATE TRIGGER refuse_results BEFORE UPDATE ON snapshots BEGIN SELECT RAISE(ABORT, '" + databaseError + "'); END"); err != nil {
-		t.Fatal(err)
+	for _, table := range []string{"snapshots", "collector_state"} {
+		if _, err := db.Exec("CREATE TRIGGER refuse_" + table + " BEFORE UPDATE ON " + table + " BEGIN SELECT RAISE(ABORT, '" + databaseError + "'); END"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	username.Store("bob")
 	server.engine.Trigger(monitor.ReconcileRequest{Collectors: []string{"users"}})
@@ -114,13 +124,16 @@ func TestUnstoredPollResultsAreVisibleToOperators(t *testing.T) {
 	if !strings.Contains(apiStatus, `"degraded":true`) {
 		t.Fatalf("API status during the fault: %s", apiStatus)
 	}
+	if !degradedFinding() {
+		t.Fatal("the Settings diagnostics do not report the fault")
+	}
 	for name, text := range map[string]string{"status page": page, "metrics": exposition, "API": apiStatus, "readiness reason": body.BaselineReason} {
 		if strings.Contains(text, "secret-value-7c1") || strings.Contains(text, "constraint failed") {
 			t.Fatalf("%s shows the database error: %s", name, text)
 		}
 	}
 
-	if _, err := db.Exec("DROP TRIGGER refuse_results"); err != nil {
+	if _, err := db.Exec("DROP TRIGGER refuse_snapshots; DROP TRIGGER refuse_collector_state"); err != nil {
 		t.Fatal(err)
 	}
 	server.engine.Trigger(monitor.ReconcileRequest{Collectors: []string{"users"}})
@@ -131,6 +144,9 @@ func TestUnstoredPollResultsAreVisibleToOperators(t *testing.T) {
 	}
 	if got := metricSample(t, exposition, "tailstate_poll_apply_failures_total"); got < 1 {
 		t.Fatalf("the counter fell to %v after the fault", got)
+	}
+	if degradedFinding() {
+		t.Fatal("the Settings diagnostics still report the fault after a stored poll")
 	}
 	if page := authGet(t, server, "/status", cookies).Body.String(); strings.Contains(page, heading) {
 		t.Fatal("the status page still reports the fault after a stored poll")

@@ -406,8 +406,8 @@ While this lasts:
   cause is a lack of space (the database limit or a full volume) or another
   write error. It never shows the database error itself; that is in the log as
   `apply collected inventory`.
-- `/readyz` reports `degraded` and stays at `200`, and the read-only API reports
-  `"degraded": true`.
+- `/readyz` reports `degraded` and stays at `200`, the read-only API reports
+  `"degraded": true`, and the Settings diagnostics warn about it.
 - `tailstate_poll_apply_failures_total` rises with every poll that is not
   stored. `tailstate_baseline_degraded` is `1`, and
   `tailstate_collector_failures` counts the failures per collector. The

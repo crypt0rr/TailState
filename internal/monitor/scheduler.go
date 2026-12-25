@@ -149,8 +149,8 @@ func (e *Engine) runScheduledPoll(ctx context.Context, client *tailscale.Client,
 // device and inventory timers from ever being served.
 func (e *Engine) serveElapsedPolls(ctx context.Context, client *tailscale.Client, settings store.Settings, deviceTimer, inventoryTimer *time.Timer) {
 	if ctx.Err() != nil {
-		// Shutdown has begun. Do not start a scheduled poll that would only
-		// record its own cancellation as a collector failure.
+		// Shutdown has begun. Do not start a scheduled poll that would be
+		// interrupted before its first collector.
 		return
 	}
 	select {

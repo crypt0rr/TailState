@@ -20,6 +20,8 @@ rollback requires restoring the backup taken before the upgrade. See
 - WeCom digests over 2,048 bytes and Twilio digests over 1,500 bytes are shortened to fit. Larger ones were rejected and dead-lettered; for WeCom this happened since 0.20.2 (#395).
 - A `title` set in a Discord, Mattermost, Telegram, Twilio, or Zulip destination URL now counts toward the message limit, so a full-size digest with such a title is no longer rejected or split (#395).
 - A Zulip topic that is longer than the server allows is dead-lettered at once as "message too large for this destination" instead of being retried for 24 hours and holding back later alerts. The size checks that Shoutrrr v0.25.1 adds for Twilio, MQTT, and PagerDuty are handled the same way (#395).
+- A restart or shutdown during a poll is no longer recorded as a failure of the collectors that had not answered yet. Since 0.19.2 it could degrade the status, turn unsupported collectors into failing ones, and send a false "collectors unhealthy" notice after three restarts (#392).
+- A retention transaction whose time budget runs out just before its commit is now logged as an overrun instead of failing the cleanup pass and raising `tailstate_cleanup_failures_total`; real commit errors still fail the pass (#396).
 
 ### Security
 - Build with Go 1.27.5 to include the standard-library fixes for HTTP, multipart, and JSON handling ([GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037), [GO-2026-7038](https://pkg.go.dev/vuln/GO-2026-7038), [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039), [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049), [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051), [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052), #361).

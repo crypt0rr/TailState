@@ -843,6 +843,13 @@ func (s *Store) cleanupTransaction(ctx context.Context, stats *CleanupStats, pha
 	stats.Transactions++
 	if phase.exec != nil {
 		changed, err := phase.exec(batchCtx, s.db, phase.query, args)
+		if errors.Is(err, sql.ErrTxDone) && batchCtx.Err() != nil {
+			// database/sql rolls a transaction back once its context ends, and a
+			// Commit just after that reports ErrTxDone. Report why the context
+			// ended instead, so that an expired budget is an overrun. Any other
+			// commit error is a real failure, even after the budget.
+			err = batchCtx.Err()
+		}
 		if err != nil {
 			return 0, fmt.Errorf("cleanup %s: %w", phase.name, err)
 		}

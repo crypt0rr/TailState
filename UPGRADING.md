@@ -55,6 +55,63 @@ migration without performing it.
   Changes recorded by the newer release after the upgrade are lost; export
   evidence packs first if you need them.
 
+## Upgrading to 0.21.0
+
+The database stays at schema 17, and rolling back to 0.20.5 needs no database
+restore. Nothing has to be changed before the upgrade, but this release behaves
+differently in the places below.
+
+**Notifications**
+
+- A mute rule for a tag now also mutes posture changes of devices that carry
+  the tag, so an existing tag rule can mute more than before. Device shares and
+  changes to a device's own tags still notify.
+- A mute rule for a posture attribute must use the recorded field path, such as
+  `postureAttributes.attributes.custom:tier`. Rules with the path that was
+  documented before never matched; replace them.
+- `mqtts`, `xmpps`, and `hangouts` destinations now receive plain text or Slack
+  formatting instead of raw Markdown. Choose Markdown under **Edit
+  destination** to keep the old format.
+- Settings, `tailstate doctor`, and the log at startup name every enabled
+  destination whose stored URL this release does not accept.
+- After the first start you can receive one notice about the database size, if
+  it is above 80% of `TAILSTATE_DATABASE_LIMIT_BYTES`, and one about each
+  collector that is unsupported and was never reported.
+
+**API clients and scripts**
+
+- `/api/v1/history`, `/api/v1/evidence`, and the evidence download answer `400`
+  to an invalid parameter value or a query string that cannot be decoded. They
+  used to ignore it and return unfiltered data. Percent-encode `%` and `;` in
+  values such as `resource`. `/api/v1/evidence` also refuses `after`, which it
+  never applied.
+- Export an evidence pack again if it failed verification because of a
+  truncated earlier snapshot. The new pack verifies.
+- A page of `/api/v1/history` can have `truncated: true` together with
+  `has_next: false`. The batches in `skipped_batches` were then too large for
+  any page; read them with `batch=<id>` and a narrower filter.
+- `scripts/restore.sh` has new messages. An interrupted `admin compact`,
+  `admin backup`, or `admin rekey` exits with code 1 instead of 130 or 143.
+  `tailstate doctor` exits with code 3 when the ledger no longer holds the last
+  checkpointed entry.
+- A script or uptime check that opens `/login?next=...` without a cookie gets a
+  small page that reloads once. Request `/login` without `next` instead.
+
+**Monitoring**
+
+- Copy [`alerts.yml`](docs/prometheus/alerts.yml) again to get the new rules.
+- While poll results cannot be stored, `/readyz` reports `degraded` (still with
+  status 200) and the collectors count as failing. The existing
+  `TailStateBaselineDegraded` and `TailStateCollectorFailing` rules can fire
+  during such a fault, which was only logged before. The new rule
+  `TailStatePollResultsNotStored` names the cause.
+- The two queue-age metrics now include the item in flight, so a healthy
+  delivery can show an age of a few seconds.
+- If you use [ledger checkpoints](docs/evidence.md#checkpoint-state), their
+  state is `unknown` until this release has sent the first one. On an idle
+  ledger, `TailStateCheckpointNotDelivered` is only meaningful with the repeat
+  turned on, for example `tailstate evidence checkpoint -repeat-days 7`.
+
 ## Upgrading to 0.20.5
 
 The database stays at schema 17. This release updates Shoutrrr from v0.23.0

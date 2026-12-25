@@ -13,6 +13,11 @@ rollback requires restoring the backup taken before the upgrade. See
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-25
+
+- **Schema:** 17 (unchanged)
+- **Rollback:** image-only rollback to 0.20.5 is safe; it ignores the new values in the `meta` table.
+
 ### Added
 - Ledger checkpoints now report one state (`off`, `none_sent`, `pending`, `delivered`, `failed`, `destination_unavailable`, `integrity_error`, or `unknown`) as `tailstate_evidence_checkpoint_state`, with the time and sequence of the last delivered checkpoint. `tailstate doctor`, the Settings diagnostics, and `tailstate evidence checkpoint` report the same state; `doctor` exits with code 3 on an integrity error (#417).
 - Example alert rules for a checkpoint destination that is disabled or removed, a ledger that no longer holds the last checkpointed entry, and no delivered checkpoint for 14 days (#417).
@@ -64,6 +69,8 @@ rollback requires restoring the backup taken before the upgrade. See
 - Correct the README example image tag, state that every notification service except `generic`, `logger`, and Google Chat rejects unknown URL options, and explain that `skiptlsverify` has no effect for services with an HTTP API (#414).
 
 ### Maintenance
+- Update Shoutrrr to v0.27.0. Slack messages no longer contain blank lines (#389).
+- Update SQLite to v1.64.0 without changing the database schema, and the Alpine image for the runtime files to 3.25 (#381, #382).
 - Check in CI that the README example image tag equals `.env.example`, and read the documented linter versions from the CI workflow (#414).
 
 ## [0.20.5] - 2026-12-25
@@ -411,7 +418,9 @@ Releases before 0.11.16 are described in their
 [GitHub release notes](https://github.com/crypt0rr/TailState/releases); their
 schema versions are listed in [UPGRADING.md](UPGRADING.md#schema-history).
 
-[Unreleased]: https://github.com/crypt0rr/TailState/compare/v0.20.4...HEAD
+[Unreleased]: https://github.com/crypt0rr/TailState/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/crypt0rr/TailState/compare/v0.20.5...v0.21.0
+[0.20.5]: https://github.com/crypt0rr/TailState/compare/v0.20.4...v0.20.5
 [0.20.4]: https://github.com/crypt0rr/TailState/compare/v0.20.3...v0.20.4
 [0.20.3]: https://github.com/crypt0rr/TailState/compare/v0.20.2...v0.20.3
 [0.20.2]: https://github.com/crypt0rr/TailState/compare/v0.20.1...v0.20.2

@@ -553,13 +553,19 @@ func (a *batchApply) recordCollectorPartial(result model.Collected, fetched stri
 // of an episode queues one health notice and records the previous
 // successful poll, from which the removals confirmed after the guard
 // releases are attributed.
+//
+// The failure count drives the guard's release, so it counts only consecutive
+// guarded responses: an episode starts at 1 whatever ordinary failures came
+// before it, or a poll that failed for another reason would stand in for one
+// of the two responses the guard has to hold back.
 func (a *batchApply) recordRemovalGuard(collector string, baseline, missingCount, present int, fetched string) error {
 	var previousError, previousSuccess string
 	stateErr := a.tx.QueryRowContext(a.ctx, "SELECT last_error,COALESCE(last_success,'') FROM collector_state WHERE generation=? AND collector=?", a.generation, collector).Scan(&previousError, &previousSuccess)
 	if stateErr != nil && !errors.Is(stateErr, sql.ErrNoRows) {
 		return stateErr
 	}
-	if !strings.HasPrefix(previousError, removalGuardPrefix) {
+	continued := strings.HasPrefix(previousError, removalGuardPrefix)
+	if !continued {
 		a.unhealthy = append(a.unhealthy, notify.CollectorHealth{Collector: collector, Reason: healthMassRemoval, Detail: fmt.Sprintf("%d of %d resources missing from a complete response; removals are reported only if they stay missing", missingCount, missingCount+present)})
 		if previousSuccess != "" {
 			if _, err := a.tx.ExecContext(a.ctx, "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", removalGuardMetaPrefix+collector, fmt.Sprintf("%d %s", a.generation, previousSuccess)); err != nil {
@@ -567,7 +573,7 @@ func (a *batchApply) recordRemovalGuard(collector string, baseline, missingCount
 			}
 		}
 	}
-	_, err := a.tx.ExecContext(a.ctx, `INSERT INTO collector_state(generation,collector,supported,baseline,last_success,last_error,failure_count,unhealthy_notified,partial,partial_error_count) VALUES(?,?,1,?,?,?,1,0,0,0) ON CONFLICT(generation,collector) DO UPDATE SET supported=1,last_success=excluded.last_success,last_error=excluded.last_error,failure_count=collector_state.failure_count+1,unhealthy_notified=0,partial=0,partial_error_count=0`, a.generation, collector, baseline, fetched, fmt.Sprintf("%s (%d missing, %d present)", removalGuardPrefix, missingCount, present))
+	_, err := a.tx.ExecContext(a.ctx, `INSERT INTO collector_state(generation,collector,supported,baseline,last_success,last_error,failure_count,unhealthy_notified,partial,partial_error_count) VALUES(?,?,1,?,?,?,1,0,0,0) ON CONFLICT(generation,collector) DO UPDATE SET supported=1,last_success=excluded.last_success,last_error=excluded.last_error,failure_count=CASE WHEN ? THEN collector_state.failure_count+1 ELSE 1 END,unhealthy_notified=0,partial=0,partial_error_count=0`, a.generation, collector, baseline, fetched, fmt.Sprintf("%s (%d missing, %d present)", removalGuardPrefix, missingCount, present), boolInt(continued))
 	return err
 }
 

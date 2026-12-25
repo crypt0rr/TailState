@@ -445,6 +445,10 @@ func (s *Store) appendEvidenceLedgerTx(ctx context.Context, tx *sql.Tx, batchID 
 	return nil
 }
 
+// evidenceLedgerPayloadBetweenReads is a test seam invoked after a batch row
+// and its triggers are read and before its events are read.
+var evidenceLedgerPayloadBetweenReads func(batchID int64)
+
 func evidenceLedgerPayload(ctx context.Context, queryer ledgerQueryer, batchID int64) ([]byte, evidenceLedgerBatch, error) {
 	var batch evidenceLedgerBatch
 	var triggerID sql.NullInt64
@@ -477,6 +481,9 @@ func evidenceLedgerPayload(ctx context.Context, queryer ledgerQueryer, batchID i
 	}
 	if len(batch.TriggerIDs) == 0 && batch.TriggerID > 0 {
 		batch.TriggerIDs = []int64{batch.TriggerID}
+	}
+	if evidenceLedgerPayloadBetweenReads != nil {
+		evidenceLedgerPayloadBetweenReads(batchID)
 	}
 	eventRows, err := queryer.QueryContext(ctx, `SELECT id,generation,observed_at,collector,event_type,resource_id,name,changes_json,before_json,after_json,muted,attribution FROM events WHERE batch_id=? ORDER BY id`, batchID)
 	if err != nil {

@@ -64,7 +64,7 @@ resource, or user appears in a label.
 | | `tailstate_snapshot_limit_bytes`, `tailstate_event_value_limit_bytes`, `tailstate_history_page_limit_bytes`, `tailstate_reject_limit_bytes` | Configured snapshot, event, history, and rejection limits |
 | Physical files | `tailstate_storage_database_file_bytes`, `tailstate_storage_wal_bytes`, `tailstate_storage_shm_bytes`, `tailstate_storage_physical_bytes` | Observed physical sizes (see [WAL and read concurrency](operations.md#wal-and-read-concurrency)) |
 | Truncation | `tailstate_snapshot_truncations_total`, `tailstate_event_value_truncations_total`, `tailstate_history_page_truncations_total`, `tailstate_oversized_writes_rejected_total` | Snapshot truncation, event-value truncation, history-page truncation, and oversized raw writes represented by a metadata marker |
-| Retention cleanup | `tailstate_cleanup_runs_total`, `tailstate_cleanup_failures_total`, `tailstate_cleanup_remaining`, `tailstate_cleanup_remaining_passes_total`, `tailstate_cleanup_transactions_total`, `tailstate_cleanup_duration_seconds`, `tailstate_cleanup_rows_total{table=...}` | Retention cleanup progress (see [Retention cleanup](operations.md#retention-cleanup)) |
+| Retention cleanup | `tailstate_cleanup_runs_total`, `tailstate_cleanup_failures_total`, `tailstate_cleanup_remaining`, `tailstate_cleanup_remaining_passes_total`, `tailstate_cleanup_transactions_total`, `tailstate_cleanup_duration_seconds`, `tailstate_cleanup_rows_total{table=...}` | Retention cleanup progress (see [Retention cleanup](operations.md#retention-cleanup)). `tailstate_cleanup_remaining` is `1` while the last pass left expired rows for a later pass; for hours on end, that means cleanup is not catching up. |
 | | `tailstate_cleanup_last_success_timestamp_seconds` | Unix time of the last retention pass that finished without error in this process; `0` until one does. The value is process-local, so it returns to `0` after a restart until the startup pass succeeds. |
 | Ledger checkpoints | `tailstate_evidence_checkpoint_state{state="off\|none_sent\|pending\|delivered\|failed\|destination_unavailable\|integrity_error\|unknown"}` | Exactly one state is `1` (see [Checkpoint state](evidence.md#checkpoint-state)) |
 | | `tailstate_evidence_checkpoint_last_delivered_timestamp_seconds`, `tailstate_evidence_checkpoint_last_delivered_sequence` | When the newest delivered checkpoint was accepted by its destination, and its ledger sequence; both are `0` until a delivery is known. They survive restarts and the retention of the notification itself. |
@@ -77,7 +77,7 @@ These signals make storage pressure visible without exposing destination URLs, p
 TailState's own notifications cannot tell you that notification delivery is
 broken, so alert on `/metrics` from an independent Prometheus.
 [`prometheus/alerts.yml`](prometheus/alerts.yml) contains example rules,
-validated in CI with `promtool check rules`:
+validated in CI with `promtool check rules` and `promtool test rules`:
 
 | Alert | Fires when |
 | --- | --- |
@@ -95,6 +95,7 @@ validated in CI with `promtool check rules`:
 | `TailStateStorageLimitNotEnforced` | `tailstate_storage_limit_enforced == 0`: the database needs compaction |
 | `TailStateRetentionCleanupFailing` | Retention cleanup keeps failing |
 | `TailStateRetentionCleanupStale` | No retention pass has finished without error for two hours |
+| `TailStateRetentionCleanupBacklog` | `tailstate_cleanup_remaining == 1` for six hours: retention passes finish but leave expired rows behind |
 | `TailStateCheckpointDestinationUnavailable` | The destination chosen for ledger checkpoints is disabled or removed |
 | `TailStateCheckpointIntegrityError` | The evidence ledger no longer holds the last checkpointed entry |
 | `TailStateCheckpointNotDelivered` | Ledger checkpoints are on, but none was delivered for 14 days. An idle ledger sends nothing, so this rule needs the [repeat](evidence.md#repeat-on-an-idle-ledger), with fewer days than the threshold, to be meaningful |

@@ -455,7 +455,10 @@ const (
 	// large backlog cannot hold the writer for longer than one bounded batch.
 	defaultCleanupBatchSize         = 128
 	defaultCleanupTransactionBudget = 250 * time.Millisecond
-	defaultCleanupPassBudget        = 2 * time.Second
+	// The pass budget is also the budget of an escalated retry, a single
+	// transaction. Other writers wait for that transaction, so it must stay
+	// clearly below the 5-second busy_timeout and health bookkeeping timeout.
+	defaultCleanupPassBudget = 2 * time.Second
 )
 
 // CleanupOptions controls one resumable retention pass. Zero values select
@@ -503,8 +506,8 @@ type CleanupStats struct {
 }
 
 // CleanupOverrun records one transaction that ran past its budget while the
-// caller's context was still live. Escalated marks the retry of an oversized
-// batch, which runs with the pass budget.
+// caller's context was still live. Escalated marks the retry of a single batch
+// that cannot be made smaller, which runs with the pass budget.
 type CleanupOverrun struct {
 	Phase     string
 	Budget    time.Duration
@@ -527,12 +530,12 @@ func (s *Store) Cleanup(ctx context.Context, retention time.Duration) error {
 // CleanupWithOptions runs a bounded, resumable retention pass. Every batch is
 // an independent transaction capped by BatchSize and TransactionBudget. A
 // transaction that runs past its budget is recorded in Overruns and does not
-// fail the pass: its phase is left for a later pass, and the phases after it
-// still run. An oversized batch, one whose oldest candidate alone holds more
-// events than BatchSize, is retried once per pass with the pass budget (see
-// runCleanupPhase). When less than one TransactionBudget remains, the pass
-// ends with Remaining set, and a later pass continues from the same keyset
-// predicates without skipping rows.
+// fail the pass: its phase is left for a later pass, which selects half as many
+// rows, and the phases after it still run. An event batch that overruns on its
+// own cannot be made smaller, so one such batch per pass is retried with the
+// pass budget (see runCleanupPhase). When less than one TransactionBudget
+// remains, the pass ends with Remaining set, and a later pass continues from
+// the same keyset predicates without skipping rows.
 func (s *Store) CleanupWithOptions(ctx context.Context, options CleanupOptions) (stats CleanupStats, err error) {
 	started := time.Now()
 	defer func() { stats.Duration = time.Since(started) }()
@@ -725,8 +728,9 @@ type cleanupPhase struct {
 	// exec, when set, runs one bounded transaction of the phase in place of
 	// executing query as one statement. It records its own counts and
 	// returns the number of rows it changed. query lists candidate batches
-	// oldest first with their event counts, so running it with a limit of one
-	// reports whether the oldest batch is oversized (see escalationDue).
+	// oldest first with their event counts, so running it with a limit of two
+	// reports whether a selection held only the oldest batch (see
+	// selectedSingleBatch).
 	exec func(ctx context.Context, db *sql.DB, query string, args []any) (int64, error)
 }
 
@@ -736,10 +740,12 @@ type cleanupBudget struct {
 	deadline    time.Time
 	transaction time.Duration
 	// escalation is the budget of the one escalated retry a pass may spend on
-	// an oversized batch: the pass budget itself.
+	// a single batch that overran: the pass budget itself.
 	escalation time.Duration
 	// escalated records that the pass has spent its escalated retry.
 	escalated bool
+	// batchSize is the full selection of a transaction. A phase that overran
+	// selects fewer rows (see runCleanupPhase).
 	batchSize int
 }
 
@@ -762,10 +768,21 @@ const (
 // candidate rows, a transaction overruns, or the pass has no budget left.
 //
 // A transaction that exceeds its budget while ctx is live is an overrun, not a
-// failure. An oversized batch gets one escalated retry per pass (see
-// escalationDue). If that retry also overruns, or the overrun was not an
-// oversized batch, the phase is deferred to a later pass.
+// failure. The phase is then deferred to a later pass, which selects half as
+// many rows, down to one. Deferring instead of retrying at once keeps the pass
+// budget for the phases after this one. A transaction that needs at most a
+// quarter of its budget doubles a reduced selection again, so one slow moment
+// does not slow down the rest of a backlog; the margin keeps the larger
+// selection from overrunning in turn.
+//
+// A single event batch is removed whole and cannot be made smaller, so it gets
+// one escalated retry per pass instead, whatever its event count. If that retry
+// also overruns, the phase is deferred.
 func (s *Store) runCleanupPhase(ctx context.Context, stats *CleanupStats, phase cleanupPhase, budget *cleanupBudget) (cleanupPhaseOutcome, error) {
+	selection := budget.batchSize
+	if reduced, ok := s.cleanupSelections.Load(phase.name); ok {
+		selection = min(selection, reduced.(int))
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return cleanupPhaseOutOfBudget, err
@@ -776,8 +793,13 @@ func (s *Store) runCleanupPhase(ctx context.Context, stats *CleanupStats, phase 
 		if time.Until(budget.deadline) < budget.transaction {
 			return cleanupPhaseOutOfBudget, nil
 		}
-		changed, err := s.cleanupTransaction(ctx, stats, phase, budget.batchSize, budget.transaction)
+		started := time.Now()
+		changed, err := s.cleanupTransaction(ctx, stats, phase, selection, budget.transaction)
 		if err == nil {
+			if selection < budget.batchSize && time.Since(started) <= budget.transaction/4 {
+				selection = min(2*selection, budget.batchSize)
+				s.cleanupSelections.Store(phase.name, selection)
+			}
 			if changed == 0 {
 				return cleanupPhaseDone, nil
 			}
@@ -787,18 +809,22 @@ func (s *Store) runCleanupPhase(ctx context.Context, stats *CleanupStats, phase 
 			return cleanupPhaseOutOfBudget, err
 		}
 		stats.Overruns = append(stats.Overruns, CleanupOverrun{Phase: phase.name, Budget: budget.transaction})
-		retry, err := s.escalationDue(ctx, phase, budget)
+		single, err := s.selectedSingleBatch(ctx, phase, selection)
 		if err != nil {
 			return cleanupPhaseOutOfBudget, err
 		}
-		if !retry {
+		if !single {
+			s.cleanupSelections.Store(phase.name, max(selection/2, 1))
+			return cleanupPhaseDeferred, nil
+		}
+		if budget.escalated || budget.escalation <= budget.transaction {
 			return cleanupPhaseDeferred, nil
 		}
 		budget.escalated = true
-		started := time.Now()
-		changed, err = s.cleanupTransaction(ctx, stats, phase, budget.batchSize, budget.escalation)
+		started = time.Now()
+		changed, err = s.cleanupTransaction(ctx, stats, phase, 1, budget.escalation)
 		// The escalated attempt does not reduce the time left for the phases
-		// after this one, so one oversized batch cannot starve them.
+		// after this one, so one slow batch cannot starve them.
 		budget.deadline = budget.deadline.Add(time.Since(started))
 		if err == nil {
 			if changed == 0 {
@@ -814,27 +840,37 @@ func (s *Store) runCleanupPhase(ctx context.Context, stats *CleanupStats, phase 
 	}
 }
 
-// escalationDue reports whether an overrun may be retried with the pass
-// budget. Only an oversized batch qualifies: the oldest candidate of a batch
-// phase must alone hold more events than one batch may, because only such a
-// batch cannot be made smaller. A pass retries at most once, and only when the
-// pass budget exceeds the transaction budget. The probe reads through the
-// reader pool, so it neither waits for the writer nor counts against a
-// transaction budget.
-func (s *Store) escalationDue(ctx context.Context, phase cleanupPhase, budget *cleanupBudget) (bool, error) {
-	if phase.exec == nil || budget.escalated || budget.escalation <= budget.transaction {
+// selectedSingleBatch reports whether a transaction of the given selection took
+// only the oldest batch, so that a smaller selection would take the same one.
+// That is the case when the selection is one, when there is no second
+// candidate, or when the two oldest batches together hold more events than the
+// selection (see deleteExpiredBatches). It is false for a phase that selects
+// rows instead of batches. The probe reads through the reader pool, so it
+// neither waits for the writer nor counts against a transaction budget.
+func (s *Store) selectedSingleBatch(ctx context.Context, phase cleanupPhase, selection int) (bool, error) {
+	if phase.exec == nil {
 		return false, nil
 	}
-	args := append(append([]any(nil), phase.args...), 1)
-	var batch, events int64
-	err := s.readDB().QueryRowContext(ctx, phase.query, args...).Scan(&batch, &events)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+	args := append(append([]any(nil), phase.args...), 2)
+	rows, err := s.readDB().QueryContext(ctx, phase.query, args...)
 	if err != nil {
 		return false, fmt.Errorf("cleanup %s: %w", phase.name, err)
 	}
-	return events > int64(budget.batchSize), nil
+	defer rows.Close()
+	var batches int
+	var events int64
+	for rows.Next() {
+		var batch, count int64
+		if err := rows.Scan(&batch, &count); err != nil {
+			return false, fmt.Errorf("cleanup %s: %w", phase.name, err)
+		}
+		batches++
+		events += count
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("cleanup %s: %w", phase.name, err)
+	}
+	return batches == 1 || batches == 2 && (selection == 1 || events > int64(selection)), nil
 }
 
 // isCleanupOverrun reports whether err is a transaction exceeding its own
@@ -884,8 +920,8 @@ func (s *Store) cleanupTransaction(ctx context.Context, stats *CleanupStats, pha
 // or absent. query lists candidate batches oldest first with their event
 // counts; its last argument is the batch size, which bounds the events one
 // transaction deletes. The oldest batch is always taken, even when it alone
-// holds more events; runCleanupPhase retries such a transaction once per pass
-// with the pass budget, so a large batch cannot stall retention.
+// holds more events; runCleanupPhase retries a single batch that overruns once
+// per pass with the pass budget, so a slow batch cannot stall retention.
 func deleteExpiredBatches(ctx context.Context, db *sql.DB, query string, args []any) (events, batches int64, err error) {
 	limit := int64(args[len(args)-1].(int))
 	tx, err := db.BeginTx(ctx, nil)

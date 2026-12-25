@@ -40,6 +40,8 @@ docker run --rm -v "$PWD:/repo" -w /repo "$(ci_image ghcr.io/zizmorcore/zizmor)"
   --offline --min-severity low --config .github/zizmor.yml .github/workflows
 docker run --rm --entrypoint promtool -v "$PWD/docs/prometheus:/rules:ro" \
   "$(ci_image prom/prometheus)" check rules /rules/alerts.yml
+docker run --rm --entrypoint promtool -v "$PWD/docs/prometheus:/rules:ro" \
+  "$(ci_image prom/prometheus)" test rules /rules/alerts_test.yml
 ```
 
 When changing dependency declarations or the Renovate configuration, also

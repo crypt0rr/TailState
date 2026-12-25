@@ -70,8 +70,8 @@ func TestPersistentCleanupErrorDoesNotRetryEverySecond(t *testing.T) {
 }
 
 // TestCleanupLogsTransactionOverrun runs one pass in which every transaction
-// overruns a one-nanosecond budget. The 300-event batch is oversized, so its
-// escalated retry removes it. Each overrun must be logged as a warning, the
+// overruns a one-nanosecond budget. The only batch cannot be made smaller, so
+// its escalated retry removes it. Each overrun must be logged as a warning, the
 // pass must not count as a failure, and the next pass must wait on the first
 // backoff step instead of the continuation interval.
 func TestCleanupLogsTransactionOverrun(t *testing.T) {
@@ -92,7 +92,7 @@ func TestCleanupLogsTransactionOverrun(t *testing.T) {
 
 	engine := New(st, "", "", "test", &scriptedSender{})
 	var backoff cleanupBackoff
-	delay := engine.cleanupPass(ctx, store.CleanupOptions{Retention: time.Hour, TransactionBudget: time.Nanosecond}, &backoff, false)
+	delay := engine.cleanupPass(ctx, store.CleanupOptions{Retention: time.Hour, TransactionBudget: time.Nanosecond, PassBudget: time.Minute}, &backoff, false)
 
 	warned := false
 	for _, line := range strings.Split(logs.String(), "\n") {

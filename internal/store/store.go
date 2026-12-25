@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,6 +36,11 @@ type Store struct {
 	// cleanupSuccessNanos is the completion time, in Unix nanoseconds, of the
 	// last retention pass that returned no error; 0 before the first one.
 	cleanupSuccessNanos atomic.Int64
+	// cleanupSelections maps a retention phase name to the number of rows its
+	// next transaction selects (int). A phase has an entry only after one of its
+	// transactions overran; without one it uses the full batch size. The entries
+	// outlive a pass, because a phase is halved at most once per pass.
+	cleanupSelections sync.Map
 }
 
 type Settings struct {

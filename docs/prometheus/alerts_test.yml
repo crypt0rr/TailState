@@ -1,0 +1,44 @@
+# Unit tests for the example alerting rules.
+#
+#   promtool test rules docs/prometheus/alerts_test.yml
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 5m
+
+tests:
+  # Retention passes that keep leaving expired rows behind.
+  - interval: 5m
+    input_series:
+      - series: 'tailstate_cleanup_remaining{job="tailstate",instance="tailstate.example.com"}'
+        values: '1+0x80'
+    alert_rule_test:
+      - eval_time: 5h55m
+        alertname: TailStateRetentionCleanupBacklog
+        exp_alerts: []
+      - eval_time: 6h
+        alertname: TailStateRetentionCleanupBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: tailstate
+              instance: tailstate.example.com
+            exp_annotations:
+              summary: "TailState retention cleanup has left expired rows behind for six hours"
+              description: >-
+                Retention passes finish, but each one leaves expired rows for the
+                next, so storage may keep growing. Find the "retention cleanup
+                transaction exceeded its budget" warnings, which name the table: the
+                host is too slow or too busy to remove those rows in time. Without
+                such warnings, a large backlog is still being removed.
+              runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/operations.md#retention-cleanup
+
+  # A backlog that was removed completely after five hours, and a new one since.
+  - interval: 5m
+    input_series:
+      - series: 'tailstate_cleanup_remaining{job="tailstate",instance="tailstate.example.com"}'
+        values: '1+0x60 0 1+0x40'
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: TailStateRetentionCleanupBacklog
+        exp_alerts: []

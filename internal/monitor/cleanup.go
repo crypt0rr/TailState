@@ -53,9 +53,11 @@ type cleanupBackoff struct {
 var errCleanupOverrun = errors.New("retention transaction exceeded its budget")
 
 // overran schedules the next pass after a pass that overran a transaction
-// budget. An escalated overrun means a batch needs more than the pass budget,
-// so retrying it every continuation interval would hold the writer for the
-// whole pass budget each second; the backoff spaces those attempts out.
+// budget. The next pass selects fewer rows, so it usually ends the overruns and
+// with them the backoff. A single batch that needs more than the pass budget
+// keeps overrunning, and retrying it every continuation interval would hold the
+// writer for the whole pass budget each second; the backoff spaces those
+// attempts out.
 func (b *cleanupBackoff) overran() time.Duration {
 	return b.next(true, errCleanupOverrun)
 }

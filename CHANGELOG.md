@@ -20,6 +20,7 @@ rollback requires restoring the backup taken before the upgrade. See
 - Settings marks the notification destination that receives ledger checkpoints, and warns before and after you disable or remove it (#417).
 - After you add a mute rule, Settings shows how many recent changes in History it would have muted, how many would have lost only some fields, and the highest severity among them. A rule that matches nothing says so (#415).
 - TailState checks the stored URL of every enabled notification destination at startup, in `doctor`, and on the Settings page, and names each destination whose URL this release does not accept or cannot decrypt. The URL is never shown. Notifications for a rejected URL keep waiting and are delivered after you correct it, within the 24-hour retry window (#418).
+- Send a notice to every enabled destination when the database uses more than 80% of `TAILSTATE_DATABASE_LIMIT_BYTES`, and another above 95%, with the used size, the limit, and what to do. If both are crossed at once, only the 95% notice is sent. Each threshold is notified again only after the pressure fell more than 5 percentage points below it. A full volume is not covered (#416).
 
 ### Changed
 - After saving monitoring settings, the Status page names the settings that changed and says when the webhook secret was removed. Secret values are never shown (#399).
@@ -43,6 +44,9 @@ rollback requires restoring the backup taken before the upgrade. See
 - Interrupting `admin compact` or `admin backup` with Ctrl-C or SIGTERM no longer leaves a full copy of the database behind; the command removes it and exits with code 1. An interrupted `admin rekey` stops before it commits, or completes (#413).
 - `admin compact` removes the temporary copies that an earlier, killed compaction left in the data directory (#413).
 - Admin commands run as root give the lock files the owner of the database, so they no longer keep the service from starting, and they repair lock files that an earlier release left owned by root (#413).
+- Send expiry warnings that came due while every destination was disabled once a destination is enabled again; before, they were marked as sent and lost. Collectors that are still failing or unsupported after such a pause are now reported too, and no "recovered" notice follows an "unhealthy" one that was never queued (#405).
+- Attribute changes on devices that partial `device_details` polls skipped: the audit log is now searched from the last time each device was read, instead of from the last partial poll, which left the change as "actor unknown". A change is also no longer credited to an edit from before its resource was last read when a removal or another collector in the same poll needs a longer search; only the two-minute clock-skew tolerance remains (#406).
+- Hold back two suspicious responses in the mass-removal guard also when earlier polls failed. After a failed poll the guard held back only one response, so a false removal of a whole collector could be reported one poll early (#407).
 
 ### Documentation
 - Correct the documented field path for muting a posture attribute to `postureAttributes.attributes.custom:tier`. A rule with the old path was accepted but never matched (#408).

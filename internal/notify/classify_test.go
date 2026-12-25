@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -180,6 +181,51 @@ func TestProviderRejectionsArePermanent(t *testing.T) {
 	}
 	if got := SafeDeliveryMessage("notification delivery failed with HTTP 502"); got != "notification delivery failed with HTTP 502" {
 		t.Fatalf("exact HTTP reason was not preserved: %q", got)
+	}
+}
+
+// TestZulipQueueCleanupKeepsTheMessageOutcome guards the request Shoutrrr makes
+// after a Zulip message: it deletes the event queue its limits lookup created.
+// That success must not hide why the message was refused, or a permanent
+// rejection is retried for 24 hours and holds back every later alert.
+func TestZulipQueueCleanupKeepsTheMessageOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		status     int
+		permanent  bool
+		retryAfter time.Duration
+		reason     string
+	}{
+		{status: http.StatusBadRequest, permanent: true, reason: "notification rejected by provider (HTTP 400)"},
+		{status: http.StatusRequestEntityTooLarge, permanent: true, reason: messageTooLargeReason},
+		{status: http.StatusTooManyRequests, retryAfter: 2 * time.Minute, reason: "notification delivery failed with HTTP 429"},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			var requests []string
+			sender := senderWithTransport(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				requests = append(requests, r.Method+" "+r.URL.Path)
+				response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: r}
+				response.Body = io.NopCloser(strings.NewReader(`{"result":"success","queue_id":"1:1"}`))
+				if r.URL.Path == "/api/v1/messages" {
+					response.StatusCode = tc.status
+					response.Header.Set("Retry-After", "120")
+				}
+				return response, nil
+			}))
+			err := sender.Send(context.Background(), "zulip://bot%40example.com:key@zulip.example/?stream=ops&topic=alerts", "hello")
+			if len(requests) != 3 || requests[2] != "DELETE /api/v1/events" {
+				t.Fatalf("requests=%v, want the queue deleted after the message", requests)
+			}
+			var delivery *DeliveryError
+			if !errors.As(err, &delivery) || delivery.Status != tc.status || delivery.Permanent != tc.permanent {
+				t.Fatalf("delivery=%+v, want status %d permanent=%t", delivery, tc.status, tc.permanent)
+			}
+			if tc.retryAfter != 0 && delivery.RetryAfter != tc.retryAfter {
+				t.Fatalf("RetryAfter=%s, want %s", delivery.RetryAfter, tc.retryAfter)
+			}
+			if got := SafeDeliveryError(err); got != tc.reason {
+				t.Fatalf("reason=%q, want %q", got, tc.reason)
+			}
+		})
 	}
 }
 

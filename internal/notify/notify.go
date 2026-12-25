@@ -100,7 +100,12 @@ func (t rejectRedirectTransport) RoundTrip(req *http.Request) (*http.Response, e
 	if err != nil {
 		return nil, err
 	}
-	t.record.observe(response)
+	// Shoutrrr sends no message with DELETE. It removes the event queue its
+	// Zulip limits lookup created, after the message, so that answer must not
+	// replace the provider's answer to the message.
+	if req.Method != http.MethodDelete {
+		t.record.observe(response)
+	}
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
 		_ = response.Body.Close()
 		return nil, fmt.Errorf("redirect response %s", response.Status)

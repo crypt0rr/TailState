@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -43,6 +44,19 @@ const EvidencePublicKeyLimitBytes = maxEvidencePublicKeyBytes
 // ErrEvidencePackTooLarge indicates that not even the newest selected batch
 // can be exported within the bounded pack size.
 var ErrEvidencePackTooLarge = errors.New("history evidence pack exceeds the size limit")
+
+// EvidenceBatchTooLargeError is the ErrEvidencePackTooLarge of an export. It
+// names the batch that does not fit in a pack, so a caller can export the
+// batches below it by using BatchID as the cursor.
+type EvidenceBatchTooLargeError struct {
+	BatchID int64
+}
+
+func (e *EvidenceBatchTooLargeError) Error() string {
+	return fmt.Sprintf("%v: batch %d", ErrEvidencePackTooLarge, e.BatchID)
+}
+
+func (e *EvidenceBatchTooLargeError) Unwrap() error { return ErrEvidencePackTooLarge }
 
 // errEvidenceContinuation means a history page reported more batches but none
 // of them could be loaded, because they were removed after selection. The part
@@ -215,9 +229,9 @@ type evidenceContent struct {
 // NextCursor set to its oldest batch ID. Exporting again with
 // filter.Cursor=NextCursor returns the next part, so the chain covers every
 // matching batch exactly once and each part verifies on its own.
-// ErrEvidencePackTooLarge is returned only when not even one batch fits. A part
-// whose batches were removed during the read is not signed; the export fails
-// and can be retried.
+// An EvidenceBatchTooLargeError is returned only when not even one batch fits;
+// the chain continues below the batch it names. A part whose batches were
+// removed during the read is not signed; the export fails and can be retried.
 func (s *Store) ExportEvidencePack(ctx context.Context, filter HistoryFilter) ([]byte, error) {
 	if filter.Limit <= 0 || filter.Limit > maxEvidenceBatches {
 		filter.Limit = maxEvidenceBatches
@@ -228,9 +242,9 @@ func (s *Store) ExportEvidencePack(ctx context.Context, filter HistoryFilter) ([
 	if err != nil {
 		return nil, err
 	}
-	if len(page.Batches) == 0 && page.Truncated {
+	if len(page.Batches) == 0 && len(page.SkippedBatches) > 0 {
 		// The newest matching batch alone exceeds the read budget.
-		return nil, ErrEvidencePackTooLarge
+		return nil, &EvidenceBatchTooLargeError{BatchID: page.SkippedBatches[0]}
 	}
 	ledgerHead, err := s.evidenceLedgerHead(ctx)
 	if err != nil {
@@ -249,7 +263,7 @@ func (s *Store) ExportEvidencePack(ctx context.Context, filter HistoryFilter) ([
 	}
 	fit := evidenceBatchesWithinCaps(batches, links)
 	if fit == 0 && len(batches) > 0 {
-		return nil, ErrEvidencePackTooLarge
+		return nil, &EvidenceBatchTooLargeError{BatchID: batches[0].ID}
 	}
 	generatedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	build := func(count int) ([]byte, error) {
@@ -296,7 +310,7 @@ func (s *Store) ExportEvidencePack(ctx context.Context, filter HistoryFilter) ([
 		}
 	}
 	if good == 0 {
-		return nil, ErrEvidencePackTooLarge
+		return nil, &EvidenceBatchTooLargeError{BatchID: batches[0].ID}
 	}
 	return goodEncoded, nil
 }

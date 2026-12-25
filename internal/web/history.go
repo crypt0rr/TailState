@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -56,8 +57,9 @@ func (s *Server) historyExport(w http.ResponseWriter, r *http.Request) {
 	filter := evidenceExportFilter(r)
 	pack, err := s.store.ExportEvidencePack(r.Context(), filter)
 	if err != nil {
-		if errors.Is(err, store.ErrEvidencePackTooLarge) {
-			http.Error(w, "history export is too large: the newest matching batch alone exceeds the evidence pack size limit; narrow the filters and try again", http.StatusRequestEntityTooLarge)
+		var tooLarge *store.EvidenceBatchTooLargeError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, fmt.Sprintf("history export is too large: batch %[1]d alone exceeds the evidence pack size limit. To export the older batches without it, enter %[1]d as the next cursor under \"Download next part\" on the History page. To export part of batch %[1]d, narrow the filters, for example to one collector or resource.", tooLarge.BatchID), http.StatusRequestEntityTooLarge)
 			return
 		}
 		http.Error(w, "export history", http.StatusInternalServerError)

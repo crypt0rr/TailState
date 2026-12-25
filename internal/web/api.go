@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -380,8 +381,21 @@ func (s *Server) apiEvidence(w http.ResponseWriter, r *http.Request) {
 	}
 	pack, err := s.store.ExportEvidencePack(r.Context(), evidenceExportFilter(r))
 	if err != nil {
-		if errors.Is(err, store.ErrEvidencePackTooLarge) {
-			apiError(w, http.StatusRequestEntityTooLarge, "too_large", "The evidence pack is too large; narrow the filters.")
+		var tooLarge *store.EvidenceBatchTooLargeError
+		if errors.As(err, &tooLarge) {
+			// The field names are those of the history page trailer, so a
+			// client continues past the batch in the same way.
+			writeJSON(w, http.StatusRequestEntityTooLarge, struct {
+				Error            string  `json:"error"`
+				ErrorDescription string  `json:"error_description"`
+				SkippedBatches   []int64 `json:"skipped_batches"`
+				NextCursor       int64   `json:"next_cursor"`
+			}{
+				Error:            "too_large",
+				ErrorDescription: fmt.Sprintf("Batch %d alone exceeds the evidence pack size limit. Pass next_cursor as cursor to export the older batches without it, or narrow the filters to export part of it.", tooLarge.BatchID),
+				SkippedBatches:   []int64{tooLarge.BatchID},
+				NextCursor:       tooLarge.BatchID,
+			})
 			return
 		}
 		slog.Error("export evidence for API", "error", err)

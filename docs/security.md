@@ -316,7 +316,11 @@ accepts `after` for newer batches). A malformed date is refused with `400`
 (1 to 100 batches, default 20). Evidence accepts `limit` as the History
 download does: the default is the largest pack (100 batches), a smaller
 positive value requests smaller parts, and a pack cut short reports
-`truncated` and the `next_cursor` to pass as `cursor` for the next part. Each history
+`truncated` and the `next_cursor` to pass as `cursor` for the next part. A
+single batch that does not fit in a pack is refused with `413` (`too_large`);
+the answer names it in `skipped_batches` and carries the `next_cursor` that
+continues below it, so a client can export everything except that batch (see
+[Evidence packs](evidence.md#evidence-packs)). Each history
 line is either one `{"type":"batch",...}` object (batch metadata, the ledger
 sequence and hash, events with field diffs and redacted normalized
 snapshots, and per-destination delivery status by destination ID and name)

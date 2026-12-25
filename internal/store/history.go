@@ -91,7 +91,7 @@ func (s *Store) listHistory(ctx context.Context, filter HistoryFilter, byteLimit
 			// An evidence export ends its part here instead of skipping an
 			// oversized batch, because a signed part must not leave out a
 			// matching batch.
-			if estimate <= byteLimit || includeLedgerPayload {
+			if estimate <= byteLimit || (includeLedgerPayload && len(loadedBatches) > 0) {
 				page.TruncationReason = "history page byte budget reached"
 				stopped = true
 				break
@@ -102,6 +102,10 @@ func (s *Store) listHistory(ctx context.Context, filter HistoryFilter, byteLimit
 			page.TruncationReason = "a batch is larger than the history page byte budget"
 			page.SkippedBatches = append(page.SkippedBatches, batch.ID)
 			accounted = append(accounted, batch.ID)
+			if includeLedgerPayload {
+				// The export refuses this batch by name and needs nothing else.
+				break
+			}
 			continue
 		}
 		loaded, err := s.loadHistoryBatch(ctx, batch, filter, includeLedgerPayload)

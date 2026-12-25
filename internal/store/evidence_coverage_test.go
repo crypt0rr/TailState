@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -53,28 +54,39 @@ func TestEvidenceExportChainsPacksAtEventCap(t *testing.T) {
 
 // TestEvidenceExportRejectsOnlyAnUnexportableNewestBatch keeps the error for
 // the one case that cannot make progress: the newest matching batch alone
-// is over a budget.
+// is over a budget. The error names that batch, whichever budget refused it.
 func TestEvidenceExportRejectsOnlyAnUnexportableNewestBatch(t *testing.T) {
 	ctx := context.Background()
-	oversized := testStore(t)
-	insertEvidenceBatches(t, oversized, 1, 1, `"`+strings.Repeat("x", 6<<20)+`"`, "device")
-	if _, err := oversized.ExportEvidencePack(ctx, HistoryFilter{}); !errors.Is(err, ErrEvidencePackTooLarge) {
-		t.Fatalf("oversized newest batch export error=%v, want %v", err, ErrEvidencePackTooLarge)
+	assertRefused := func(label string, st *Store, filter HistoryFilter, batchID int64) {
+		t.Helper()
+		_, err := st.ExportEvidencePack(ctx, filter)
+		var tooLarge *EvidenceBatchTooLargeError
+		if !errors.Is(err, ErrEvidencePackTooLarge) || !errors.As(err, &tooLarge) || tooLarge.BatchID != batchID {
+			t.Fatalf("%s export error=%v, want %v for batch %d", label, err, ErrEvidencePackTooLarge, batchID)
+		}
 	}
+	oversized := testStore(t)
+	insertEvidenceBatches(t, oversized, 1, 1, "", "device")
+	id := insertEvidenceBatches(t, oversized, 1, 2, `"`+strings.Repeat("x", 3<<20)+`"`, "device")[0]
+	insertEvidenceBatches(t, oversized, 1, 1, "", "device")
+	assertRefused("oversized batch", oversized, HistoryFilter{Cursor: id + 1}, id)
+	// The pack always carries the batch's complete ledger payload, so a narrow
+	// filter cannot help once that payload alone is over the budget.
+	assertRefused("narrowed oversized batch", oversized, HistoryFilter{BatchID: id, ResourceID: fmt.Sprintf("device-%d-1", id)}, id)
 
 	crowded := testStore(t)
-	insertEvidenceBatches(t, crowded, 1, maxEvidenceEvents+1, "[]", "device")
-	if _, err := crowded.ExportEvidencePack(ctx, HistoryFilter{}); !errors.Is(err, ErrEvidencePackTooLarge) {
-		t.Fatalf("over-cap newest batch export error=%v, want %v", err, ErrEvidencePackTooLarge)
+	id = insertEvidenceBatches(t, crowded, 1, maxEvidenceEvents+1, "[]", "device")[0]
+	assertRefused("over-cap newest batch", crowded, HistoryFilter{}, id)
+	// Only the exported events count towards the event cap.
+	if _, err := crowded.ExportEvidencePack(ctx, HistoryFilter{BatchID: id, ResourceID: fmt.Sprintf("device-%d-7", id)}); err != nil {
+		t.Fatalf("narrowed over-cap batch export error=%v", err)
 	}
 
 	// The read budget passes this batch (its estimate counts raw bytes), but
 	// HTML escaping makes the encoded pack six times larger.
 	escaped := testStore(t)
-	insertEvidenceBatches(t, escaped, 1, 1, `"`+strings.Repeat("<", 1<<20)+`"`, "device")
-	if _, err := escaped.ExportEvidencePack(ctx, HistoryFilter{}); !errors.Is(err, ErrEvidencePackTooLarge) {
-		t.Fatalf("over-size encoded newest batch export error=%v, want %v", err, ErrEvidencePackTooLarge)
-	}
+	id = insertEvidenceBatches(t, escaped, 1, 1, `"`+strings.Repeat("<", 1<<20)+`"`, "device")[0]
+	assertRefused("over-size encoded newest batch", escaped, HistoryFilter{}, id)
 }
 
 func TestExportEvidencePackLedgerAndDecodeErrors(t *testing.T) {

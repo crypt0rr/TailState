@@ -631,6 +631,31 @@ func TestLastDeliveredCheckpointOutlivesItsNotification(t *testing.T) {
 	}
 }
 
+// TestLateDeliveryIsRecordedWhileDestinationIsUnavailable checks that a
+// checkpoint which arrived only after the next one became due is still recorded
+// as delivered when its destination is disabled before the next check. No later
+// checkpoint is sent then, so nothing else would record it before retention
+// removes the notification.
+func TestLateDeliveryIsRecordedWhileDestinationIsUnavailable(t *testing.T) {
+	st, ctx, destinationID := checkpointFixture(t)
+	start := time.Date(2026, 10, 23, 0, 0, 0, 0, time.UTC)
+	const interval = 6 * time.Hour
+	first := enqueueCheckpoint(t, st, start, interval)
+	advanceLedger(t, st, "advanced")
+	deliveredAt := start.Add(interval)
+	finishCheckpoint(t, st, "delivered", deliveredAt)
+	if err := st.SetDestinationEnabled(ctx, destinationID, false); err != nil {
+		t.Fatal(err)
+	}
+	if sent, err := st.EnqueueLedgerCheckpointIfDue(ctx, deliveredAt.Add(time.Minute), interval, checkpointMessage); sent || !errors.Is(err, ErrEvidenceCheckpointDestinationUnavailable) {
+		t.Fatalf("disabled destination sent=%t err=%v", sent, err)
+	}
+	removeCheckpointRows(t, st)
+	if health := checkpointHealth(t, st); health.State != EvidenceCheckpointDestinationUnavailable || health.DeliveredSequence != first.Sequence || !health.DeliveredAt.Equal(deliveredAt) {
+		t.Fatalf("health after retention=%+v, want sequence %d delivered %s", health, first.Sequence, deliveredAt)
+	}
+}
+
 // TestLedgerCheckpointRepeatConfirmsAnIdleLedger checks the optional repeat: an
 // idle ledger sends the last checkpoint again with a new recorded time and a
 // valid signature once per repeat interval, and not at all while the repeat is

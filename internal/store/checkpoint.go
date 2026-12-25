@@ -558,6 +558,13 @@ func (s *Store) EnqueueLedgerCheckpointIfDue(ctx context.Context, now time.Time,
 		return false, tx.Commit()
 	}
 	if err := checkCheckpointDestination(ctx, tx, destinationID); err != nil {
+		if recorded && errors.Is(err, ErrEvidenceCheckpointDestinationUnavailable) {
+			// Nothing is sent for as long as the destination is unavailable, so
+			// this may be the last call that still finds the notification.
+			if commitErr := tx.Commit(); commitErr != nil {
+				return false, commitErr
+			}
+		}
 		return false, err
 	}
 	signature := base64.RawStdEncoding.EncodeToString(ed25519.Sign(s.evidenceKey.private, ledgerCheckpointStatement(sequence, head, now, s.evidenceKey.keyID)))

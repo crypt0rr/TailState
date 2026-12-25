@@ -43,10 +43,10 @@ func (e *Engine) scheduler(ctx context.Context) {
 	var settingsRevision string
 	var client *tailscale.Client
 	var settings store.Settings
-	var deviceTimer, inventoryTimer *time.Timer
+	var deviceTimer, inventoryTimer *pollTimer
 	triggerTimer := time.NewTicker(durableTriggerPollInterval)
 	defer triggerTimer.Stop()
-	stop := func(t *time.Timer) {
+	stop := func(t *pollTimer) {
 		if t != nil && !t.Stop() {
 			select {
 			case <-t.C:
@@ -86,8 +86,8 @@ func (e *Engine) scheduler(ctx context.Context) {
 				// Persisted per-collector deadlines (failure retries, unsupported
 				// confirmation) must survive a restart instead of being replaced by
 				// the full configured interval.
-				deviceTimer = time.NewTimer(e.pollTimerDelay(ctx, settings.Generation, tailscale.CoreCollectors, settings.DeviceInterval, initialSuccess))
-				inventoryTimer = time.NewTimer(e.pollTimerDelay(ctx, settings.Generation, tailscale.InventoryCollectors, settings.InventoryInterval, initialSuccess))
+				deviceTimer = newPollTimer(e.pollTimerDelay(ctx, settings.Generation, tailscale.CoreCollectors, settings.DeviceInterval, initialSuccess))
+				inventoryTimer = newPollTimer(e.pollTimerDelay(ctx, settings.Generation, tailscale.InventoryCollectors, settings.InventoryInterval, initialSuccess))
 			} else {
 				// Refreshing a credential or interval must not reset the baseline,
 				// but the old timers must not keep using the previous interval.
@@ -95,8 +95,8 @@ func (e *Engine) scheduler(ctx context.Context) {
 				// fixes a broken secret gets the pending retry promptly.
 				stop(deviceTimer)
 				stop(inventoryTimer)
-				deviceTimer = time.NewTimer(e.pollTimerDelay(ctx, settings.Generation, tailscale.CoreCollectors, settings.DeviceInterval, true))
-				inventoryTimer = time.NewTimer(e.pollTimerDelay(ctx, settings.Generation, tailscale.InventoryCollectors, settings.InventoryInterval, true))
+				deviceTimer = newPollTimer(e.pollTimerDelay(ctx, settings.Generation, tailscale.CoreCollectors, settings.DeviceInterval, true))
+				inventoryTimer = newPollTimer(e.pollTimerDelay(ctx, settings.Generation, tailscale.InventoryCollectors, settings.InventoryInterval, true))
 			}
 		}
 		// Handle the low-latency in-memory requests first when any are queued.
@@ -104,6 +104,7 @@ func (e *Engine) scheduler(ctx context.Context) {
 		// durable queue remains the source of truth and is replayed once the
 		// fast path has drained.
 		if e.processFastTriggers(ctx, client, settings) {
+			e.advanceTimers(ctx, settings, deviceTimer, inventoryTimer)
 			e.serveElapsedPolls(ctx, client, settings, deviceTimer, inventoryTimer)
 			continue
 		}
@@ -111,6 +112,7 @@ func (e *Engine) scheduler(ctx context.Context) {
 		// reconcile even if the webhook secret is later cleared. Disabling new
 		// ingress must not strand work that was acknowledged earlier.
 		if len(e.trigger) == 0 && e.processDurableTriggers(ctx, client, settings) {
+			e.advanceTimers(ctx, settings, deviceTimer, inventoryTimer)
 			// A backlog of due triggers keeps this branch busy on every pass, so
 			// the select below is not reached. Serve any elapsed scheduled poll
 			// first, or the device and inventory collectors would starve.
@@ -123,7 +125,9 @@ func (e *Engine) scheduler(ctx context.Context) {
 		case <-e.wake:
 			continue
 		case request := <-e.trigger:
-			e.processFastTriggers(ctx, client, settings, request)
+			if e.processFastTriggers(ctx, client, settings, request) {
+				e.advanceTimers(ctx, settings, deviceTimer, inventoryTimer)
+			}
 		case <-triggerTimer.C:
 			// The durable queue is checked at the top of the loop. This timer
 			// also wakes the scheduler when a retry becomes due after a crash.
@@ -136,18 +140,61 @@ func (e *Engine) scheduler(ctx context.Context) {
 	}
 }
 
+// pollTimer is one interval timer with the time it fires at.
+type pollTimer struct {
+	*time.Timer
+	due time.Time
+}
+
+func newPollTimer(delay time.Duration) *pollTimer {
+	return &pollTimer{Timer: time.NewTimer(delay), due: time.Now().Add(delay)}
+}
+
+// arm restarts the timer, which has fired or is not needed at its old time.
+func (t *pollTimer) arm(delay time.Duration) {
+	t.due = time.Now().Add(delay)
+	t.Reset(delay)
+}
+
+// advance makes the timer fire after delay if that is earlier than it would
+// have. It never moves the timer back: a stream of triggers would then keep
+// postponing the scheduled poll. A timer that has fired is left alone, because
+// its due time is in the past.
+func (t *pollTimer) advance(delay time.Duration) {
+	if time.Now().Add(delay).Before(t.due) {
+		t.arm(delay)
+	}
+}
+
+// advanceTimers brings the interval timers forward to the first collector that
+// is due, after a poll that a trigger or the administrator requested. Such a
+// poll can leave a short retry behind (a failed or partial collector, an
+// unsupported response to confirm), which would otherwise wait for a timer that
+// was armed before it.
+func (e *Engine) advanceTimers(ctx context.Context, settings store.Settings, deviceTimer, inventoryTimer *pollTimer) {
+	if ctx.Err() != nil {
+		return
+	}
+	if delay, found := e.collectorsDueIn(ctx, settings.Generation, tailscale.CoreCollectors); found {
+		deviceTimer.advance(delay)
+	}
+	if delay, found := e.collectorsDueIn(ctx, settings.Generation, tailscale.InventoryCollectors); found {
+		inventoryTimer.advance(delay)
+	}
+}
+
 // runScheduledPoll polls the collectors of one interval timer and re-arms that
 // timer for its next deadline.
-func (e *Engine) runScheduledPoll(ctx context.Context, client *tailscale.Client, settings store.Settings, timer *time.Timer, collectors []string, interval time.Duration) {
+func (e *Engine) runScheduledPoll(ctx context.Context, client *tailscale.Client, settings store.Settings, timer *pollTimer, collectors []string, interval time.Duration) {
 	success := e.poll(ctx, client, settings, collectors, false)
-	timer.Reset(e.pollTimerDelay(ctx, settings.Generation, collectors, interval, success))
+	timer.arm(e.pollTimerDelay(ctx, settings.Generation, collectors, interval, success))
 }
 
 // serveElapsedPolls runs each scheduled poll whose timer has already fired,
 // without waiting for it. Trigger batches return to the top of the loop instead
 // of reaching the select, so a continuous backlog would otherwise keep the
 // device and inventory timers from ever being served.
-func (e *Engine) serveElapsedPolls(ctx context.Context, client *tailscale.Client, settings store.Settings, deviceTimer, inventoryTimer *time.Timer) {
+func (e *Engine) serveElapsedPolls(ctx context.Context, client *tailscale.Client, settings store.Settings, deviceTimer, inventoryTimer *pollTimer) {
 	if ctx.Err() != nil {
 		// Shutdown has begun. Do not start a scheduled poll that would be
 		// interrupted before its first collector.
@@ -171,26 +218,30 @@ func (e *Engine) serveElapsedPolls(ctx context.Context, client *tailscale.Client
 // must wake the scheduler even when the inventory interval is several hours.
 func (e *Engine) pollTimerDelay(ctx context.Context, generation int64, collectors []string, base time.Duration, successful bool) time.Duration {
 	delay := nextPollDelay(base, successful)
+	if due, found := e.collectorsDueIn(ctx, generation, collectors); found {
+		return min(delay, due)
+	}
+	return delay
+}
+
+// collectorsDueIn returns how long it takes until the first of the collectors
+// is due. It reports false when no deadline is known.
+func (e *Engine) collectorsDueIn(ctx context.Context, generation int64, collectors []string) (time.Duration, bool) {
 	deadline, found, err := e.earliestCollectorDue(ctx, generation, collectors)
 	if err != nil {
 		slog.Error("read collector next poll deadline", "error", err)
-		return delay
+		return 0, false
 	}
 	if !found {
-		return delay
+		return 0, false
 	}
-	if deadline.IsZero() {
-		// A missing deadline means the row is due now. Keep a small floor so a
-		// transient write failure cannot turn the scheduler into a tight loop.
-		return min(delay, time.Second)
+	if remaining := time.Until(deadline); remaining > 0 {
+		return remaining, true
 	}
-	if remaining := time.Until(deadline); remaining < delay {
-		if remaining <= 0 {
-			return min(delay, time.Second)
-		}
-		return remaining
-	}
-	return delay
+	// A missing deadline (the zero time) means the row is due now. Keep a small
+	// floor so a deadline that stays in the past cannot turn the scheduler into
+	// a tight loop.
+	return time.Second, true
 }
 
 // schedulerIdentityChanged distinguishes a first configuration or tailnet/

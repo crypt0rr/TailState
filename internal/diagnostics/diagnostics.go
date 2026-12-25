@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/crypt0rr/tailstate/internal/boot"
+	"github.com/crypt0rr/tailstate/internal/store"
 )
 
 // Severity is the impact level of a diagnostic finding.
@@ -56,6 +57,7 @@ type Runtime struct {
 	DatabaseMissing        bool
 	SchemaVersion          int
 	SchemaMigrationPending bool
+	EvidenceCheckpoints    store.EvidenceCheckpointState
 	Storage                StorageRuntime
 }
 
@@ -231,6 +233,9 @@ func Build(config boot.Config, runtime Runtime, request *http.Request) Report {
 			})
 		}
 	}
+	if checkpoint, found := checkpointFinding(runtime.EvidenceCheckpoints); found {
+		add(checkpoint)
+	}
 	if runtime.Storage.DatabaseLimitBytes > 0 && runtime.Storage.StoragePressure >= 0.9 {
 		severity := SeverityWarning
 		summary := "TailState storage is approaching its configured database budget."
@@ -290,6 +295,43 @@ func Build(config boot.Config, runtime Runtime, request *http.Request) Report {
 	}
 
 	return report
+}
+
+// checkpointFinding returns the finding for ledger checkpoints that stopped or
+// did not arrive. The other states need no action.
+func checkpointFinding(state store.EvidenceCheckpointState) (Finding, bool) {
+	switch state {
+	case store.EvidenceCheckpointIntegrityError:
+		return Finding{
+			Code:        "evidence_checkpoint_integrity_error",
+			Severity:    SeverityError,
+			Summary:     "The evidence ledger no longer holds the entry of the last checkpoint, or the record of that checkpoint is unreadable, so no checkpoint is sent.",
+			Remediation: "Keep a copy of the data directory, then run `tailstate evidence audit` with -min-sequence and -expect-head from a checkpoint notification you received.",
+		}, true
+	case store.EvidenceCheckpointDestinationUnavailable:
+		return Finding{
+			Code:        "evidence_checkpoint_destination_unavailable",
+			Severity:    SeverityWarning,
+			Summary:     "The notification destination chosen for evidence ledger checkpoints is disabled or removed, so no checkpoint is sent.",
+			Remediation: "Enable the destination in Settings, or choose another with `tailstate evidence checkpoint -destination-id N`. Run `tailstate evidence checkpoint` to list the IDs.",
+		}, true
+	case store.EvidenceCheckpointFailed:
+		return Finding{
+			Code:        "evidence_checkpoint_failed",
+			Severity:    SeverityWarning,
+			Summary:     "The last evidence ledger checkpoint was not delivered: its notification was dead-lettered.",
+			Remediation: "Find the cause in Delivery by destination on the Status page and fix the destination. TailState sends the checkpoint again, at most every six hours.",
+		}, true
+	case store.EvidenceCheckpointUnknown:
+		return Finding{
+			Code:        "evidence_checkpoint_unknown",
+			Severity:    SeverityInfo,
+			Summary:     "It is not known whether the last evidence ledger checkpoint was delivered.",
+			Remediation: "Look for it at the destination. The next checkpoint, sent when the ledger advances, has a known outcome; `tailstate evidence checkpoint -repeat-days N` also sends one while the ledger is idle.",
+		}, true
+	default:
+		return Finding{}, false
+	}
 }
 
 // NotificationState is the delivery state shared by the Settings page,

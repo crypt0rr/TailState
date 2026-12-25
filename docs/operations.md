@@ -82,7 +82,7 @@ Add destinations on the authenticated Settings page (adding one, or changing its
 
 The interface follows the browser's light or dark preference and works down to 320-pixel-wide screens: the header wraps instead of overlapping, and on narrow screens table rows stack with every value labelled by its column name. Field differences carry "Old" and "New" text markers, so they do not depend on red/green colour. Errors are announced to screen readers, the current page is marked in the navigation, and repeated destination buttons are labelled with the destination name. The pages load no scripts and no inline styles, so the strict Content-Security-Policy stays unchanged.
 
-Destination actions (add, edit including routing and message format, enable, disable, send test, remove), mute rule changes, password changes, **Sign out all other sessions**, and the status page actions use Post/Redirect/Get: the result is shown once as a message on the page you return to, so reloading never sends another test notification or repeats an action. **Remove** opens a confirmation step that states how many pending notifications will be dead-lettered; the server refuses a removal that was not confirmed. If your session expired (including the idle timeout described in [Administrator accounts and sessions](security.md#administrator-accounts-and-sessions)) or was reset while a page was open, submitting a form clears the stale cookies and opens the login page, which then returns you to the page you were on; opening a bookmarked page while signed out returns you to it the same way. The return target must be one of TailState's own Status, History, or Settings pages: absolute, scheme-relative (`//host`), backslash, and percent-encoded variants are ignored and you land on the default page. A form submitted with a valid session but a missing or wrong CSRF token is refused with `403` and keeps the session.
+Destination actions (add, edit including routing and message format, enable, disable, send test, remove), mute rule changes, password changes, **Sign out all other sessions**, and the status page actions use Post/Redirect/Get: the result is shown once as a message on the page you return to, so reloading never sends another test notification or repeats an action. **Remove** opens a confirmation step that states how many pending notifications will be dead-lettered, and warns when the destination receives [ledger checkpoints](evidence.md#checkpoint-state); the server refuses a removal that was not confirmed. If your session expired (including the idle timeout described in [Administrator accounts and sessions](security.md#administrator-accounts-and-sessions)) or was reset while a page was open, submitting a form clears the stale cookies and opens the login page, which then returns you to the page you were on; opening a bookmarked page while signed out returns you to it the same way. The return target must be one of TailState's own Status, History, or Settings pages: absolute, scheme-relative (`//host`), backslash, and percent-encoded variants are ignored and you land on the default page. A form submitted with a valid session but a missing or wrong CSRF token is refused with `403` and keeps the session.
 
 ## Health and readiness
 
@@ -122,7 +122,7 @@ tailstate help admin backup    # one command; every command also accepts -h/--he
 | `admin backup -out FILE` | Consistent online database snapshot plus `FILE.sha256` (safe while serving) |
 | `admin compact [-incremental-vacuum]` | Release free pages (service stopped; see [Compaction](#compaction)) |
 | `evidence verify`, `evidence audit`, `evidence public-key` | Evidence verification and ledger audit; `evidence audit` also takes `-min-sequence` and `-expect-head` to check a checkpoint kept outside the database |
-| `evidence checkpoint [-destination-id N \| -clear]` | Show, choose, or clear the notification destination for signed ledger checkpoints (safe while serving; see [Ledger checkpoints](evidence.md#ledger-checkpoints)) |
+| `evidence checkpoint [-destination-id N] [-repeat-days N] [-clear]` | Show the state of signed ledger checkpoints, choose or clear their notification destination, and set the optional repeat on an idle ledger (safe while serving; see [Ledger checkpoints](evidence.md#ledger-checkpoints)) |
 | `version` | Print the version |
 
 Help output goes to standard output and exits `0`. Exit codes are stable for
@@ -161,7 +161,9 @@ pairing, setup/baseline state, and whether notifications are paused
 (`notifications_paused` when every destination is disabled,
 `notifications_no_destinations` when monitoring is configured but no
 destination exists). The Settings banner, these findings, and `/metrics` use
-one shared rule, so they always agree. In the official image
+one shared rule, so they always agree. When evidence ledger checkpoints are on,
+the report also has a finding for each state that needs attention (see
+[Checkpoint state](evidence.md#checkpoint-state)). In the official image
 (`TAILSTATE_CONTAINER=1`, set by the Dockerfile and `compose.yaml`) the
 wildcard container listener is reported as the informational
 `container_listener` finding instead of a warning, because Docker port

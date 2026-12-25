@@ -33,6 +33,9 @@ type destinationPage struct {
 	// Pending counts the pending and in-flight notifications that removing
 	// the destination would dead-letter.
 	Pending int
+	// ReceivesCheckpoints marks the destination chosen for evidence ledger
+	// checkpoints; disabling or removing it stops them.
+	ReceivesCheckpoints bool
 	// ServiceURLUnreadable flags a URL that cannot be decrypted with the
 	// current master key; DisplayURL is then empty.
 	ServiceURLUnreadable bool
@@ -203,7 +206,11 @@ func (s *Server) destinationPost(w http.ResponseWriter, r *http.Request) {
 			s.recordAdmin(r, auth.ref, change, before, notified)
 		}
 		s.engine.Wake()
-		s.redirectWithFlash(w, r, "/settings", flashKindSuccess, "Notification destination saved.")
+		message := "Notification destination saved."
+		if !enabled {
+			message += s.checkpointStopWarning(ctx, savedID, false)
+		}
+		s.redirectWithFlash(w, r, "/settings", flashKindSuccess, message)
 	case "test":
 		// A blank URL tests the saved destination. The test is rendered
 		// exactly as deliveries to it are: by URL scheme, or by the saved or
@@ -269,7 +276,7 @@ func (s *Server) destinationPost(w http.ResponseWriter, r *http.Request) {
 		s.engine.Wake()
 		message := "Notification destination enabled."
 		if !enabled {
-			message = "Notification destination disabled; its pending notifications were dead-lettered."
+			message = "Notification destination disabled; its pending notifications were dead-lettered." + s.checkpointStopWarning(ctx, id, false)
 		}
 		s.redirectWithFlash(w, r, "/settings", flashKindSuccess, message)
 	case "delete":
@@ -304,7 +311,7 @@ func (s *Server) destinationPost(w http.ResponseWriter, r *http.Request) {
 		if pending == 1 {
 			noun = "notification was"
 		}
-		s.redirectWithFlash(w, r, "/settings", flashKindSuccess, fmt.Sprintf("Removed %s; %d pending %s dead-lettered.", name, pending, noun))
+		s.redirectWithFlash(w, r, "/settings", flashKindSuccess, fmt.Sprintf("Removed %s; %d pending %s dead-lettered.", name, pending, noun)+s.checkpointStopWarning(ctx, id, true))
 	default:
 		http.Error(w, "unknown destination action", http.StatusBadRequest)
 	}
@@ -332,6 +339,32 @@ func (s *Server) destinationsBeforeChange(w http.ResponseWriter, r *http.Request
 		return nil, false
 	}
 	return destinations, true
+}
+
+// checkpointDestination returns the destination chosen for evidence ledger
+// checkpoints, or zero when checkpoints are off or the choice cannot be read.
+// It serves a warning only, so a failed read never blocks a change.
+func (s *Server) checkpointDestination(ctx context.Context) int64 {
+	checkpoints, err := s.store.EvidenceCheckpointHealth(ctx)
+	if err != nil {
+		slog.Error("load evidence checkpoint destination", "error", err)
+		return 0
+	}
+	return checkpoints.DestinationID
+}
+
+// checkpointStopWarning returns the sentence appended to the result of
+// disabling or removing destination id when it was chosen for evidence ledger
+// checkpoints, and "" otherwise. A removed destination cannot be enabled again.
+func (s *Server) checkpointStopWarning(ctx context.Context, id int64, removed bool) string {
+	if id <= 0 || s.checkpointDestination(ctx) != id {
+		return ""
+	}
+	remedy := "enable it or choose"
+	if removed {
+		remedy = "choose"
+	}
+	return " Warning: it was chosen to receive evidence ledger checkpoints, so none are sent until you " + remedy + " another destination with \"tailstate evidence checkpoint\"."
 }
 
 // storedDestination returns a saved, active destination. found is false

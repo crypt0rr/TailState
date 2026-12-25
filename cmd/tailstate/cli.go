@@ -180,14 +180,20 @@ an integrity check. With -min-sequence the ledger must also reach that sequence
 (a checkpoint kept outside the database), and with -expect-head the entry at
 that sequence must carry the given hash; -expect-head requires -min-sequence.
 `,
-	"evidence checkpoint": `Usage: tailstate evidence checkpoint [-destination-id N | -clear]
+	"evidence checkpoint": `Usage: tailstate evidence checkpoint [-destination-id N] [-repeat-days N]
+       tailstate evidence checkpoint -clear
 
-With no option, show the checkpoint destination, the last checkpoint, and the
-notification destinations with their IDs. -destination-id chooses the enabled
-destination that receives a signed checkpoint of the ledger head, at most one
-every six hours and only while the ledger advances; -clear turns checkpoints
-off. Runs while the service does, refuses while admin compact replaces the
-database, and never creates or migrates a database.
+With no option, show the checkpoint destination and state, the last checkpoint
+and its delivery, and the notification destinations with their IDs.
+-destination-id chooses the enabled destination that receives a signed
+checkpoint of the ledger head, at most one every six hours. A checkpoint is sent
+when the ledger has advanced, and again when its delivery failed or another
+destination was chosen. -repeat-days also sends the last checkpoint again, with
+a new time and signature, when the ledger has not advanced for that many days;
+the repeat is off by default. -clear turns checkpoints off. Choosing another
+destination and -clear are recorded in the administrative audit trail. Runs
+while the service does, refuses while admin compact replaces the database, and
+never creates or migrates a database.
 `,
 	"evidence public-key": `Usage: tailstate evidence public-key
 
@@ -296,7 +302,7 @@ func dispatch(args []string) error {
 				}
 				return evidencePublicKey()
 			},
-		}, "missing evidence subcommand (use evidence audit [-public-key public.key] [-batch-size N] [-min-sequence N -expect-head HEX], evidence verify [-file evidence.json] [-public-key public.key], evidence checkpoint [-destination-id N | -clear], or evidence public-key)")
+		}, "missing evidence subcommand (use evidence audit [-public-key public.key] [-batch-size N] [-min-sequence N -expect-head HEX], evidence verify [-file evidence.json] [-public-key public.key], evidence checkpoint [-destination-id N] [-repeat-days N] [-clear], or evidence public-key)")
 	case "version", "--version", "-version":
 		if done, err := parseFlags("version", newFlagSet("version"), args); done {
 			return err

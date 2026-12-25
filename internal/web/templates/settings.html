@@ -120,6 +120,13 @@
       <div class="error" role="alert">The service URL cannot be decrypted with the current master key, so notifications to this destination are dead-lettered. Edit the destination and enter its URL again, or disable or remove it.</div>
       {{- end}}
       <p class="muted destination-routing">Routing: {{.RoutingSummary}} · Format: {{.EffectiveFormat}}{{if not .Format}} (automatic){{end}}</p>
+      {{- if .ReceivesCheckpoints}}
+      {{- if .Enabled}}
+      <p class="muted destination-routing">Receives the evidence ledger checkpoints. They stop if you disable or remove this destination.</p>
+      {{- else}}
+      <div class="error" role="alert">This destination was chosen to receive the evidence ledger checkpoints. It is disabled, so none are sent. Enable it, or choose another destination with <code>tailstate evidence checkpoint</code>.</div>
+      {{- end}}
+      {{- end}}
       <div class="destination-actions">
         <form method="post" action="/settings/destinations/toggle">
           <input type="hidden" name="_csrf" value="{{$.CSRF}}">
@@ -197,6 +204,9 @@
           <p id="remove-heading-{{.ID}}"><strong>Remove {{.Name}}?</strong>
             {{if .Pending}}{{.Pending}} pending notification{{if ne .Pending 1}}s{{end}} for this destination will be dead-lettered and not delivered.{{else}}No notifications are pending for this destination.{{end}}
             Its encrypted URL is erased; History keeps its name for past deliveries. This cannot be undone.</p>
+          {{- if .ReceivesCheckpoints}}
+          <p><strong>This destination receives the evidence ledger checkpoints.</strong> After the removal none are sent until you choose another destination with <code>tailstate evidence checkpoint</code>.</p>
+          {{- end}}
           <form method="post" action="/settings/destinations/delete">
             <input type="hidden" name="_csrf" value="{{$.CSRF}}">
             <input type="hidden" name="id" value="{{.ID}}">

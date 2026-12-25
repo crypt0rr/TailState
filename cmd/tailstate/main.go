@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -283,6 +284,11 @@ func doctor(args []string) error {
 		runtime.BaselineReason = status.BaselineReason
 		runtime.Destinations = status.Destinations
 		runtime.EnabledDestinations = status.EnabledDestinations
+		checkpoints, checkpointErr := st.EvidenceCheckpointHealth(context.Background())
+		if checkpointErr != nil {
+			return fmt.Errorf("doctor evidence checkpoints: %w", checkpointErr)
+		}
+		runtime.EvidenceCheckpoints = checkpoints.State
 	}
 	if storage, storageErr := st.StorageMetrics(context.Background()); storageErr == nil {
 		runtime.Storage.DatabaseLimitBytes = storage.DatabaseLimitBytes
@@ -638,6 +644,7 @@ func evidenceCheckpoint(args []string) error {
 	flags := newFlagSet("evidence checkpoint")
 	destinationID := flags.Int64("destination-id", 0, "notification destination ID that receives signed ledger checkpoints")
 	clearDestination := flags.Bool("clear", false, "turn ledger checkpoints off")
+	repeatDays := flags.Int("repeat-days", 0, "send the last checkpoint again after this many days without a new one (1-365); 0 turns the repeat off")
 	if done, err := parseFlags("evidence checkpoint", flags, args); done {
 		return err
 	}
@@ -646,6 +653,15 @@ func evidenceCheckpoint(args []string) error {
 	}
 	if *clearDestination && *destinationID != 0 {
 		return usageError("evidence checkpoint", errors.New("-clear cannot be combined with -destination-id"))
+	}
+	// Zero is a valid value, so the flag counts as used only when it was given.
+	setRepeat := false
+	flags.Visit(func(f *flag.Flag) { setRepeat = setRepeat || f.Name == "repeat-days" })
+	if setRepeat && *clearDestination {
+		return usageError("evidence checkpoint", errors.New("-clear cannot be combined with -repeat-days"))
+	}
+	if *repeatDays < 0 || *repeatDays > store.MaxEvidenceCheckpointRepeatDays {
+		return usageError("evidence checkpoint", fmt.Errorf("-repeat-days must be between 0 and %d", store.MaxEvidenceCheckpointRepeatDays))
 	}
 	config, err := boot.Load(version)
 	if err != nil {
@@ -670,14 +686,27 @@ func evidenceCheckpoint(args []string) error {
 		fmt.Println("ledger checkpoints are off")
 		return nil
 	}
-	if *destinationID > 0 {
+	if *destinationID > 0 || setRepeat {
 		err := store.ChangeEvidenceCheckpoints(config.DatabasePath(), box, func(st *store.Store) error {
-			return st.SetEvidenceCheckpointDestination(ctx, *destinationID)
+			if *destinationID > 0 {
+				if err := st.SetEvidenceCheckpointDestination(ctx, *destinationID); err != nil {
+					return err
+				}
+			}
+			if setRepeat {
+				return st.SetEvidenceCheckpointRepeat(ctx, *repeatDays)
+			}
+			return nil
 		})
 		if err != nil {
 			return fmt.Errorf("evidence checkpoint: %w", err)
 		}
-		fmt.Printf("ledger checkpoints will be sent to notification destination %d\n", *destinationID)
+		if *destinationID > 0 {
+			fmt.Printf("ledger checkpoints will be sent to notification destination %d\n", *destinationID)
+		}
+		if setRepeat {
+			fmt.Printf("repeat while the ledger is idle: %s\n", checkpointRepeatText(*repeatDays))
+		}
 		return nil
 	}
 	st, err := store.OpenExisting(config.DatabasePath(), box)
@@ -707,8 +736,16 @@ func printEvidenceCheckpointStatus(w io.Writer, status store.EvidenceCheckpointS
 		}
 	}
 	fmt.Fprintf(w, "Ledger checkpoints: %s\n", chosen)
+	fmt.Fprintf(w, "Checkpoint state: %s\n", checkpointStateText(status.Health.State))
+	fmt.Fprintf(w, "Repeat while the ledger is idle: %s\n", checkpointRepeatText(status.RepeatDays))
 	if status.LastSequence > 0 {
 		fmt.Fprintf(w, "Last checkpoint: sequence %d, head %s, recorded %s\n", status.LastSequence, status.LastHead, status.LastSentAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(w, "Last checkpoint delivery: %s\n", checkpointStateText(status.LastDelivery))
+		if status.Health.DeliveredSequence > 0 {
+			fmt.Fprintf(w, "Last delivered checkpoint: sequence %d, delivered %s\n", status.Health.DeliveredSequence, status.Health.DeliveredAt.UTC().Format(time.RFC3339))
+		} else {
+			fmt.Fprintln(w, "Last delivered checkpoint: none recorded")
+		}
 	} else {
 		fmt.Fprintln(w, "Last checkpoint: none")
 	}
@@ -723,6 +760,35 @@ func printEvidenceCheckpointStatus(w io.Writer, status store.EvidenceCheckpointS
 			marker = " (receives checkpoints)"
 		}
 		fmt.Fprintf(w, "  %d %q %s%s\n", destination.ID, destination.Name, enabledWord(destination.Enabled), marker)
+	}
+}
+
+// checkpointRepeatText describes the repeat setting.
+func checkpointRepeatText(days int) string {
+	if days == 0 {
+		return "off"
+	}
+	return fmt.Sprintf("after %d day(s) without a new checkpoint", days)
+}
+
+// checkpointStateText names a checkpoint state as metrics do, with its meaning
+// where the name alone does not say what to do.
+func checkpointStateText(state store.EvidenceCheckpointState) string {
+	switch state {
+	case store.EvidenceCheckpointNoneSent:
+		return "none_sent (no checkpoint has been sent to the chosen destination yet)"
+	case store.EvidenceCheckpointDestinationUnavailable:
+		return "destination_unavailable (the chosen destination is disabled or removed, so nothing is sent)"
+	case store.EvidenceCheckpointIntegrityError:
+		return "integrity_error (the ledger no longer holds the entry of the last checkpoint, so nothing is sent)"
+	case store.EvidenceCheckpointPending:
+		return "pending (queued, not delivered yet)"
+	case store.EvidenceCheckpointFailed:
+		return "failed (its notification was dead-lettered)"
+	case store.EvidenceCheckpointUnknown:
+		return "unknown (its notification is no longer stored, or an earlier release sent it)"
+	default:
+		return string(state)
 	}
 }
 

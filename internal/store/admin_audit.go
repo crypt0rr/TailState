@@ -42,7 +42,15 @@ const (
 	AuditDeadLettersRetried  = "dead_letters_retried"
 	AuditAPITokenCreated     = "api_token_created"
 	AuditAPITokenRevoked     = "api_token_revoked"
+
+	AuditCheckpointDestinationChosen = "checkpoint_destination_chosen"
+	AuditCheckpointsTurnedOff        = "checkpoints_turned_off"
 )
+
+// AuditActorCommandLine is recorded in place of a session reference for a
+// change made with the tailstate command. A session reference is part of a token
+// hash, so the two are not confused.
+const AuditActorCommandLine = "command-line"
 
 // Audit outcomes.
 const (
@@ -71,6 +79,9 @@ var adminAuditLabels = map[string]string{
 	AuditDeadLettersRetried:  "Dead-lettered notifications retried",
 	AuditAPITokenCreated:     "API token created",
 	AuditAPITokenRevoked:     "API token revoked",
+
+	AuditCheckpointDestinationChosen: "Ledger checkpoint destination chosen",
+	AuditCheckpointsTurnedOff:        "Ledger checkpoints turned off",
 }
 
 // AdminAuditLabel returns the human-readable description of an event.
@@ -100,7 +111,8 @@ var ErrInvalidAdminAudit = errors.New("invalid administrative audit entry")
 
 // AdminAuditEntry is one administrative action. Fields lists the names of
 // changed settings (never their values); Target names the affected object
-// as kind:id; SessionRef is SessionRef of the acting session.
+// as kind:id; SessionRef is SessionRef of the acting session, or
+// AuditActorCommandLine.
 type AdminAuditEntry struct {
 	ID         int64
 	At         time.Time
@@ -170,22 +182,12 @@ func normalizeAdminAuditEntry(entry AdminAuditEntry) (AdminAuditEntry, error) {
 // committed change is never left without both. Every record is also logged as
 // a structured "administrative action" line for SIEM collection.
 func (s *Store) RecordAdminAudit(ctx context.Context, entry AdminAuditEntry, notice *AdminNotice) (AdminAuditEntry, error) {
-	entry, err := normalizeAdminAuditEntry(entry)
-	if err != nil {
-		return entry, err
-	}
-	entry.At = time.Now().UTC()
-	now := formatTimestamp(entry.At)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return entry, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, "INSERT INTO admin_audit(created_at,event,outcome,client_ip,session_ref,target,fields) VALUES(?,?,?,?,?,?,?)", now, entry.Event, entry.Outcome, entry.ClientIP, entry.SessionRef, entry.Target, strings.Join(entry.Fields, ","))
-	if err != nil {
-		return entry, err
-	}
-	if entry.ID, err = result.LastInsertId(); err != nil {
+	if entry, err = insertAdminAuditTx(ctx, tx, entry); err != nil {
 		return entry, err
 	}
 	if notice != nil && len(notice.Recipients) > 0 {
@@ -193,15 +195,36 @@ func (s *Store) RecordAdminAudit(ctx context.Context, entry AdminAuditEntry, not
 		if err != nil {
 			return entry, err
 		}
-		if err := enqueueOutboxForTx(ctx, tx, payloadFormat, payload, now, notice.Recipients); err != nil {
+		if err := enqueueOutboxForTx(ctx, tx, payloadFormat, payload, formatTimestamp(entry.At), notice.Recipients); err != nil {
 			return entry, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return entry, err
 	}
-	slog.Info("administrative action", "event", entry.Event, "outcome", entry.Outcome, "client_ip", entry.ClientIP, "session", entry.SessionRef, "target", entry.Target, "fields", strings.Join(entry.Fields, ","), "audit_id", entry.ID)
+	logAdminAudit(entry)
 	return entry, nil
+}
+
+// insertAdminAuditTx stores one audit record in the caller's transaction and
+// returns it with its ID and time. The caller logs it with logAdminAudit once
+// the transaction is committed.
+func insertAdminAuditTx(ctx context.Context, tx *sql.Tx, entry AdminAuditEntry) (AdminAuditEntry, error) {
+	entry, err := normalizeAdminAuditEntry(entry)
+	if err != nil {
+		return entry, err
+	}
+	entry.At = time.Now().UTC()
+	result, err := tx.ExecContext(ctx, "INSERT INTO admin_audit(created_at,event,outcome,client_ip,session_ref,target,fields) VALUES(?,?,?,?,?,?,?)", formatTimestamp(entry.At), entry.Event, entry.Outcome, entry.ClientIP, entry.SessionRef, entry.Target, strings.Join(entry.Fields, ","))
+	if err != nil {
+		return entry, err
+	}
+	entry.ID, err = result.LastInsertId()
+	return entry, err
+}
+
+func logAdminAudit(entry AdminAuditEntry) {
+	slog.Info("administrative action", "event", entry.Event, "outcome", entry.Outcome, "client_ip", entry.ClientIP, "session", entry.SessionRef, "target", entry.Target, "fields", strings.Join(entry.Fields, ","), "audit_id", entry.ID)
 }
 
 // enqueueOutboxForTx queues a system notification for each listed

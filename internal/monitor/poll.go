@@ -20,12 +20,19 @@ import (
 type pollOutcome struct {
 	success    bool
 	collectors map[string]bool
+	// interrupted marks a poll that shutdown stopped before every collector had
+	// answered. Nothing it collected is stored, so it reconciles no trigger.
+	interrupted bool
 }
 
 // succeeds reports whether a trigger that requested collectors is reconciled
 // by the poll. An empty scope means every collector, so it is judged over the
-// collectors this poll covered.
+// collectors this poll covered. An interrupted poll reconciles no scope: its
+// triggers stay queued for the next start.
 func (p pollOutcome) succeeds(collectors []string) bool {
+	if p.interrupted {
+		return false
+	}
 	collectors = normalizeCollectors(collectors)
 	if len(collectors) == 0 {
 		for _, ok := range p.collectors {
@@ -73,6 +80,12 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 	var failures []store.CollectorFailure
 	var recovered []string
 	for _, collector := range collectors {
+		if ctx.Err() != nil {
+			// Shutdown has begun. Asking the remaining collectors would only
+			// record the cancellation as a failure of each of them.
+			outcome.interrupted = true
+			break
+		}
 		if !force {
 			due, dueErr := e.store.CollectorDueWithError(ctx, settings.Generation, collector)
 			if dueErr != nil {
@@ -83,7 +96,6 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 				continue
 			}
 		}
-		polled = append(polled, collector)
 		wasUnhealthy, unhealthyErr := e.store.CollectorWasUnhealthyWithError(ctx, settings.Generation, collector)
 		if unhealthyErr != nil {
 			slog.Error("read collector health", "collector", collector, "error", unhealthyErr)
@@ -97,6 +109,14 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 		resources, err := client.Collect(pollCtx, collector)
 		duration := time.Since(started)
 		cancel()
+		if ctx.Err() != nil {
+			// The shutdown may have cut this request short, so its answer says
+			// nothing about the endpoint. A collector that ran into its own
+			// deadline (pollCtx) while ctx is live is still a real failure.
+			outcome.interrupted = true
+			break
+		}
+		polled = append(polled, collector)
 		result := model.Collected{Collector: collector, Resources: resources, Error: err, ObservedAt: time.Now().UTC()}
 		collectorSuccess := true
 		var partialErr *tailscale.PartialError
@@ -146,6 +166,14 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 	messages := e.notificationContext(settings)
 	if len(failures) > 0 {
 		e.recordCollectorFailures(ctx, settings.Generation, failures, messages)
+	}
+	if outcome.interrupted {
+		// Collectors that answered before the shutdown are not applied. Their
+		// snapshots and poll deadlines are unchanged, so nothing is lost: the
+		// next start polls the due ones again and replays the queued triggers.
+		slog.Info("poll interrupted by shutdown", "answered", len(polled), "collectors", len(collectors))
+		outcome.success = false
+		return outcome
 	}
 	if len(polled) == 0 {
 		outcome.success = success

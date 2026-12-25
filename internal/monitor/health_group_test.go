@@ -383,6 +383,10 @@ func TestCollectorUnhealthyNoticeSurvivesCancelledPoll(t *testing.T) {
 	if got := queuedNotices(t, db, "collector unhealthy"); got != 1 {
 		t.Fatalf("cancelled third failing poll queued %d unhealthy notices, want 1: %q", got, renderedOutbox(t, db))
 	}
+	// The shutdown cut the users request short. Only devices has failed.
+	if counts, err := st.CollectorFailureCounts(ctx, settings.Generation, collectors); err != nil || counts["devices"] != 3 || counts["users"] != 0 {
+		t.Fatalf("failure counts after the cancelled poll=%v err=%v, want devices=3 and users=0", counts, err)
+	}
 	for attempt := 1; attempt <= 2; attempt++ {
 		poll(ctx)
 	}

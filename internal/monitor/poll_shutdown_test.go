@@ -207,15 +207,23 @@ func TestInterruptedPollLeavesClaimedTriggersPending(t *testing.T) {
 
 // TestPollAfterShutdownAsksNoCollector covers a shutdown that arrives between a
 // trigger's claim and its poll: no collector is asked or recorded, and the
-// empty result does not count as a reconciliation of any scope.
+// empty result does not count as a reconciliation of any scope. An ordinary
+// poll does not read the deadlines either, because a read that the shutdown
+// cancels would be counted as a scheduler database error.
 func TestPollAfterShutdownAsksNoCollector(t *testing.T) {
 	st, settings, db := monitorTestStoreWithDB(t)
 	api := newShutdownAPI(t)
 	stopped, stop := context.WithCancel(context.Background())
 	stop()
-	outcome := api.engine(st).pollWithOutcomes(stopped, api.client(), settings, allCollectors(), true)
-	if outcome.success || outcome.succeeds(nil) || outcome.succeeds([]string{"devices"}) {
-		t.Fatalf("a poll that asked no collector reports success: %+v", outcome)
+	engine := api.engine(st)
+	for _, force := range []bool{true, false} {
+		outcome := engine.pollWithOutcomes(stopped, api.client(), settings, allCollectors(), force)
+		if outcome.success || outcome.succeeds(nil) || outcome.succeeds([]string{"devices"}) {
+			t.Fatalf("a poll that asked no collector reports success (force=%v): %+v", force, outcome)
+		}
+	}
+	if got := engine.CollectorDueErrors(); got != 0 {
+		t.Fatalf("a poll after shutdown counted %d scheduler database errors, want none", got)
 	}
 	if stored := collectorsWhere(t, db, "1=1"); len(stored) != 0 {
 		t.Fatalf("a poll after shutdown stored collector state for %v", stored)

@@ -186,8 +186,8 @@ func TestStoppingTheCheckpointDestinationWarns(t *testing.T) {
 	if page := post("/settings/destinations/delete", other, url.Values{"confirm": {"remove"}}); !strings.Contains(page, "Removed Other") || strings.Contains(page, warning) {
 		t.Fatal("removing another destination warned about checkpoints")
 	}
-	if page := post("/settings/destinations/delete", chosen, url.Values{"confirm": {"remove"}}); !strings.Contains(page, "Removed Anchor") || !strings.Contains(page, warning) {
-		t.Fatal("removing the checkpoint destination did not warn")
+	if page := post("/settings/destinations/delete", chosen, url.Values{"confirm": {"remove"}}); !strings.Contains(page, "Removed Anchor") || !strings.Contains(page, warning+", so none are sent until you choose another destination") {
+		t.Fatal("removing the checkpoint destination did not warn, or offered to enable it again")
 	}
 	if active, err := st.ListDestinations(ctx); err != nil || len(active) != 0 {
 		t.Fatalf("destinations after removal=%d err=%v", len(active), err)

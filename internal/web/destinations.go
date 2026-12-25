@@ -208,7 +208,7 @@ func (s *Server) destinationPost(w http.ResponseWriter, r *http.Request) {
 		s.engine.Wake()
 		message := "Notification destination saved."
 		if !enabled {
-			message += s.checkpointStopWarning(ctx, savedID)
+			message += s.checkpointStopWarning(ctx, savedID, false)
 		}
 		s.redirectWithFlash(w, r, "/settings", flashKindSuccess, message)
 	case "test":
@@ -276,7 +276,7 @@ func (s *Server) destinationPost(w http.ResponseWriter, r *http.Request) {
 		s.engine.Wake()
 		message := "Notification destination enabled."
 		if !enabled {
-			message = "Notification destination disabled; its pending notifications were dead-lettered." + s.checkpointStopWarning(ctx, id)
+			message = "Notification destination disabled; its pending notifications were dead-lettered." + s.checkpointStopWarning(ctx, id, false)
 		}
 		s.redirectWithFlash(w, r, "/settings", flashKindSuccess, message)
 	case "delete":
@@ -311,7 +311,7 @@ func (s *Server) destinationPost(w http.ResponseWriter, r *http.Request) {
 		if pending == 1 {
 			noun = "notification was"
 		}
-		s.redirectWithFlash(w, r, "/settings", flashKindSuccess, fmt.Sprintf("Removed %s; %d pending %s dead-lettered.", name, pending, noun)+s.checkpointStopWarning(ctx, id))
+		s.redirectWithFlash(w, r, "/settings", flashKindSuccess, fmt.Sprintf("Removed %s; %d pending %s dead-lettered.", name, pending, noun)+s.checkpointStopWarning(ctx, id, true))
 	default:
 		http.Error(w, "unknown destination action", http.StatusBadRequest)
 	}
@@ -355,12 +355,16 @@ func (s *Server) checkpointDestination(ctx context.Context) int64 {
 
 // checkpointStopWarning returns the sentence appended to the result of
 // disabling or removing destination id when it was chosen for evidence ledger
-// checkpoints, and "" otherwise.
-func (s *Server) checkpointStopWarning(ctx context.Context, id int64) string {
+// checkpoints, and "" otherwise. A removed destination cannot be enabled again.
+func (s *Server) checkpointStopWarning(ctx context.Context, id int64, removed bool) string {
 	if id <= 0 || s.checkpointDestination(ctx) != id {
 		return ""
 	}
-	return " Warning: it was chosen to receive evidence ledger checkpoints, so none are sent until you enable it or choose another destination with \"tailstate evidence checkpoint\"."
+	remedy := "enable it or choose"
+	if removed {
+		remedy = "choose"
+	}
+	return " Warning: it was chosen to receive evidence ledger checkpoints, so none are sent until you " + remedy + " another destination with \"tailstate evidence checkpoint\"."
 }
 
 // storedDestination returns a saved, active destination. found is false

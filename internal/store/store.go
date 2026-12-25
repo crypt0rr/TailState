@@ -97,20 +97,21 @@ type Status struct {
 	WebhookPending      int
 	WebhookProcessing   int
 	WebhookDead         int
-	// WebhookOldestPending is when the oldest pending webhook trigger was
-	// received; the zero time means none is pending.
+	// WebhookOldestPending is when the oldest webhook trigger that is waiting
+	// or being reconciled was received; the zero time means there is none.
 	WebhookOldestPending time.Time
 	// OutboxOldestPending has one entry per active destination, in ID order.
-	// Each entry holds the enqueue time of that destination's oldest pending
-	// notification, or the zero time when none is pending.
+	// Each entry holds the enqueue time of that destination's oldest
+	// notification that is waiting or in flight, or the zero time when there is
+	// none.
 	OutboxOldestPending []DestinationOldestPending
 	// Attribution is the configuration audit log state for the current
 	// generation; its zero value means it has not been checked yet.
 	Attribution AttributionSource
 }
 
-// DestinationOldestPending reports when the oldest pending notification of one
-// active destination was enqueued.
+// DestinationOldestPending reports when the oldest notification of one active
+// destination that is waiting or in flight was enqueued.
 type DestinationOldestPending struct {
 	DestinationID int64
 	Enqueued      time.Time

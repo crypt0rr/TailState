@@ -171,13 +171,21 @@ func (s *Store) Status(ctx context.Context) (Status, error) {
 	return out, nil
 }
 
-// oldestPendingWebhookTrigger returns when the oldest pending webhook trigger
-// was received, or the zero time when none is pending. The status seek on
-// webhook_triggers_due reads only pending rows, so the cost follows the pending
-// backlog rather than the table.
+// oldestPendingWebhookTriggerSQL selects when the oldest unreconciled webhook
+// trigger was received. A trigger is 'processing' while an attempt runs, so
+// that status counts too: otherwise the age of a stuck trigger would drop to
+// zero during every retry. The status seeks on webhook_triggers_due read only
+// waiting and in-flight rows, so the cost follows the backlog rather than the
+// table.
+func oldestPendingWebhookTriggerSQL() string {
+	return "SELECT MIN(received_at) FROM webhook_triggers WHERE status IN ('pending','processing')"
+}
+
+// oldestPendingWebhookTrigger returns when the oldest waiting or in-flight
+// webhook trigger was received, or the zero time when there is none.
 func oldestPendingWebhookTrigger(ctx context.Context, db *sql.DB) (time.Time, error) {
 	var received sql.NullString
-	if err := db.QueryRowContext(ctx, "SELECT MIN(received_at) FROM webhook_triggers WHERE status='pending'").Scan(&received); err != nil {
+	if err := db.QueryRowContext(ctx, oldestPendingWebhookTriggerSQL()).Scan(&received); err != nil {
 		return time.Time{}, err
 	}
 	if !received.Valid {
@@ -186,22 +194,24 @@ func oldestPendingWebhookTrigger(ctx context.Context, db *sql.DB) (time.Time, er
 	return parseWebhookTimestamp(received.String, "received_at")
 }
 
-// oldestPendingOutboxSQL selects each active destination's oldest pending
+// oldestPendingOutboxSQL selects each active destination's oldest undelivered
 // notification. Delivery claims a destination's rows in ID order and holds
-// younger rows behind an older live one, so the lowest pending ID is the head
-// of that destination's queue. MIN(id) over outbox_destination_status is one
-// index seek per destination, so the cost does not grow with the outbox.
-// Disabling a destination dead-letters its pending rows, so a disabled
-// destination reads zero.
+// younger rows behind an older live one, so the lowest live ID is the head of
+// that destination's queue. The head is 'processing' while a send runs, so that
+// status counts too: otherwise the age of a stuck queue would drop during every
+// retry. MIN(id) over outbox_destination_status is one index seek per
+// destination and status, so the cost does not grow with the outbox. Disabling
+// a destination dead-letters its live rows, so a disabled destination reads
+// zero.
 func oldestPendingOutboxSQL() string {
 	return `SELECT d.id,o.created_at
 		FROM notification_destinations d
-		LEFT JOIN outbox o ON o.id=(SELECT MIN(p.id) FROM outbox p WHERE p.destination_id=d.id AND p.status='pending')
+		LEFT JOIN outbox o ON o.id=(SELECT MIN(p.id) FROM outbox p WHERE p.destination_id=d.id AND p.status IN ('pending','processing'))
 		WHERE d.deleted_at IS NULL ORDER BY d.id`
 }
 
 // oldestPendingOutbox returns one entry per active destination; a destination
-// with nothing pending has the zero Enqueued time.
+// with nothing waiting or in flight has the zero Enqueued time.
 func oldestPendingOutbox(ctx context.Context, db *sql.DB) ([]DestinationOldestPending, error) {
 	rows, err := db.QueryContext(ctx, oldestPendingOutboxSQL())
 	if err != nil {

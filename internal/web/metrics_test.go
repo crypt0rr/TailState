@@ -305,10 +305,10 @@ func metricSample(t *testing.T, body, series string) float64 {
 
 // TestMetricsQueueAgeTracksStuckRows checks that the queue-age gauges carry
 // the labels the alert rules use, that a notification or webhook trigger left
-// pending reports an age that grows with the time it has waited, and that the
-// age clears once the row is resolved. A destination's series is labelled by
-// its numeric ID, and disabling a destination dead-letters its queue, so it
-// reads zero.
+// pending reports an age that grows with the time it has waited, that the age
+// keeps growing while an attempt hangs, and that it clears once the row is
+// resolved. A destination's series is labelled by its numeric ID, and disabling
+// a destination dead-letters its queue, so it reads zero.
 func TestMetricsQueueAgeTracksStuckRows(t *testing.T) {
 	ctx := context.Background()
 	box, err := secret.NewBox(make([]byte, 32))
@@ -415,11 +415,13 @@ func TestMetricsQueueAgeTracksStuckRows(t *testing.T) {
 	body = scrape()
 	for _, id := range []int64{paused, idle} {
 		if got := metricSample(t, body, outboxSeries(id)); got != 0 {
-			t.Fatalf("%s = %v, want 0 for a destination with nothing pending", outboxSeries(id), got)
+			t.Fatalf("%s = %v, want 0 for a destination with nothing waiting", outboxSeries(id), got)
 		}
 	}
 
-	// Delivering the notification and completing the trigger clears both ages.
+	// An attempt that hangs leases both rows while it runs. A scrape during the
+	// attempt must keep reporting their age: a drop would restart the waiting
+	// time of the lag alerts.
 	items, err := st.ClaimDueOutbox(ctx, 10)
 	if err != nil {
 		t.Fatal(err)
@@ -427,11 +429,26 @@ func TestMetricsQueueAgeTracksStuckRows(t *testing.T) {
 	if len(items) != 1 || items[0].DestinationID != primary {
 		t.Fatalf("claimed %d notification(s), want the one for Primary", len(items))
 	}
-	if err := st.DeliveredClaimed(ctx, items[0]); err != nil {
-		t.Fatal(err)
-	}
 	claims, err := st.ClaimWebhookTriggers(ctx, 10, time.Minute)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claims) != 1 {
+		t.Fatalf("claimed %d webhook trigger(s), want 1", len(claims))
+	}
+	for _, age := range []time.Duration{3 * time.Hour, 4 * time.Hour} {
+		if _, err := db.ExecContext(ctx, "UPDATE outbox SET created_at=? WHERE id=?", ago(age), items[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, "UPDATE webhook_triggers SET received_at=? WHERE id=?", ago(age), claims[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		expectAge(outboxSeries(primary), age)
+		expectAge(webhookFamily, age)
+	}
+
+	// Delivering the notification and completing the trigger clears both ages.
+	if err := st.DeliveredClaimed(ctx, items[0]); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.CompleteClaimedWebhookTriggers(ctx, claims); err != nil {

@@ -92,7 +92,7 @@ func (s *Server) writeMetrics(b *bytes.Buffer, status store.Status, storage stor
 	metricValue(b, "tailstate_outbox_pending", "gauge", "Notifications waiting for delivery.", status.Pending)
 	metricValue(b, "tailstate_outbox_processing", "gauge", "Notifications currently leased for delivery.", status.Processing)
 	metricValue(b, "tailstate_outbox_dead", "gauge", "Notifications that exhausted their delivery window.", status.Dead)
-	metricFamily(b, "tailstate_outbox_oldest_pending_age_seconds", "gauge", "Age of the oldest pending notification for each notification destination, labelled by its numeric ID; 0 when none is pending.")
+	metricFamily(b, "tailstate_outbox_oldest_pending_age_seconds", "gauge", "Age of the oldest notification waiting or in flight for each notification destination, labelled by its numeric ID; 0 when there is none.")
 	for _, lag := range status.OutboxOldestPending {
 		fmt.Fprintf(b, "tailstate_outbox_oldest_pending_age_seconds{destination=\"%d\"} %.3f\n", lag.DestinationID, queueAgeSeconds(now, lag.Enqueued))
 	}
@@ -177,7 +177,7 @@ func (s *Server) writeMetrics(b *bytes.Buffer, status store.Status, storage stor
 	metricValue(b, "tailstate_webhook_triggers_pending", "gauge", "Verified webhook deliveries waiting for reconciliation.", status.WebhookPending)
 	metricValue(b, "tailstate_webhook_triggers_processing", "gauge", "Verified webhook deliveries currently being reconciled.", status.WebhookProcessing)
 	metricValue(b, "tailstate_webhook_triggers_dead", "gauge", "Verified webhook deliveries that exhausted their retry window.", status.WebhookDead)
-	metricValue(b, "tailstate_webhook_trigger_oldest_pending_age_seconds", "gauge", "Age of the oldest verified webhook delivery still waiting for reconciliation; 0 when none is pending.", queueAgeSeconds(now, status.WebhookOldestPending))
+	metricValue(b, "tailstate_webhook_trigger_oldest_pending_age_seconds", "gauge", "Age of the oldest verified webhook delivery waiting for reconciliation or being reconciled; 0 when there is none.", queueAgeSeconds(now, status.WebhookOldestPending))
 	metricFamily(b, "tailstate_webhook_requests_total", "counter", "Tailscale webhook requests by outcome; content_fallback is an authentic delivery outside TailState's bounds that requested a full reconciliation.")
 	for _, outcome := range webhookOutcomes {
 		fmt.Fprintf(b, "tailstate_webhook_requests_total{outcome=%q} %d\n", outcome, s.webhookOutcomeCount(outcome))
@@ -282,8 +282,8 @@ func boolMetric(value bool) int {
 	return 0
 }
 
-// queueAgeSeconds returns how long an item enqueued at since has waited, or 0
-// when nothing is pending (since is the zero time). A reading clock that is
+// queueAgeSeconds returns how long ago an item was enqueued at since, or 0 when
+// nothing is waiting or in flight (since is the zero time). A reading clock that is
 // behind the stored time reports 0 rather than a negative age.
 func queueAgeSeconds(now, since time.Time) float64 {
 	if since.IsZero() {

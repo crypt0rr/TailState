@@ -48,7 +48,7 @@ resource, or user appears in a label.
 | | `tailstate_notifications_paused` | `1` when a configured installation has no destination or every destination is disabled |
 | | `tailstate_notification_destinations`, `tailstate_notification_destinations_enabled` | Notification destination totals and enabled counts |
 | Delivery queue | `tailstate_outbox_pending`, `tailstate_outbox_processing`, `tailstate_outbox_dead` | Pending, in-flight (leased), and dead-lettered notifications |
-| | `tailstate_outbox_oldest_pending_age_seconds{destination=...}` | Age of each notification destination's oldest pending notification, labelled by the destination's numeric ID; `0` when nothing is pending. Ages run from enqueue, so a dead letter requeued by **Retry dead letters** keeps its original age. Disabling a destination dead-letters its queue, so it reads `0`. |
+| | `tailstate_outbox_oldest_pending_age_seconds{destination=...}` | Age of each notification destination's oldest notification that is waiting or in flight, labelled by the destination's numeric ID; `0` when there is none. A notification that is just being sent counts too, so the age keeps rising while an attempt hangs, and a healthy delivery can show an age of a few seconds. Ages run from enqueue, so a dead letter requeued by **Retry dead letters** keeps its original age. Disabling a destination dead-letters its queue, so it reads `0`. |
 | Delivery telemetry | `tailstate_outbox_delivery_attempts_total`, `tailstate_outbox_delivery_success_total`, `tailstate_outbox_delivery_failure_total` | Delivery attempts, successes, and failures |
 | | `tailstate_outbox_lease_renewals_total`, `tailstate_outbox_lease_renewal_failures_total`, `tailstate_outbox_lease_losses_total` | Delivery lease renewals, renewal failures, and leases lost before completion |
 | | `tailstate_outbox_delivery_duration_seconds` | Histogram of delivery attempt duration |
@@ -56,7 +56,7 @@ resource, or user appears in a label.
 | | `tailstate_collector_due_errors_total` | The scheduler's total database-error counter while selecting due collectors |
 | | `tailstate_resources{collector=...}` | Resources in the current baseline |
 | Webhooks | `tailstate_webhook_triggers_pending`, `tailstate_webhook_triggers_processing`, `tailstate_webhook_triggers_dead` | Verified webhook triggers waiting, being reconciled, or past their retry window |
-| | `tailstate_webhook_trigger_oldest_pending_age_seconds` | Age of the oldest verified webhook trigger still waiting for reconciliation; `0` when none is pending |
+| | `tailstate_webhook_trigger_oldest_pending_age_seconds` | Age of the oldest verified webhook trigger that is waiting or in flight (being reconciled); `0` when there is none. As above, the age keeps rising while a reconciliation runs. |
 | | `tailstate_webhook_requests_total{outcome=...}` | Webhook requests by outcome (see [webhooks](monitoring.md#faster-reconciliation-with-tailscale-webhooks)) |
 | Change attribution | `tailstate_attribution_lookups_total{outcome=...}`, `tailstate_attribution_changes_total{result=...}` | Audit log lookups and attributed changes (see [Change attribution](monitoring.md#change-attribution)) |
 | Storage size | `tailstate_storage_bytes`, `tailstate_storage_used_bytes`, `tailstate_storage_freelist_pages`, `tailstate_storage_free_bytes`, `tailstate_storage_pressure_ratio` | Allocated and used database size, free pages and their bytes, and the used-bytes pressure ratio (see [Storage limits](operations.md#storage-limits)) |
@@ -83,13 +83,13 @@ validated in CI with `promtool check rules`:
 | --- | --- |
 | `TailStateNotificationsDeadLettered` | `tailstate_outbox_dead > 0`: a destination missed a notification |
 | `TailStateNotificationsStuck` | Notifications are pending but none was delivered for an hour |
-| `TailStateNotificationQueueLagging` | One destination's oldest pending notification has waited over an hour, while other destinations may still be delivering |
+| `TailStateNotificationQueueLagging` | One destination's oldest notification, waiting or in flight, is over an hour old, while other destinations may still be delivering |
 | `TailStateNotificationsPaused`, `TailStateNoNotificationDestinations` | Every destination is disabled, or none exists |
 | `TailStateNotReady`, `TailStateBaselineDegraded` | Setup or the first baseline is incomplete, or readiness is degraded |
 | `TailStateCollectorFailing` | A supported collector has failed three or more consecutive polls |
 | `TailStateCollectorPollOverdue`, `TailStateSchedulerDatabaseErrors` | The scheduler is behind or cannot read due collectors |
 | `TailStateWebhookTriggersDead` | Webhook triggers exhausted their retry window |
-| `TailStateWebhookTriggersLagging` | The oldest pending webhook trigger has waited over an hour for reconciliation |
+| `TailStateWebhookTriggersLagging` | The oldest webhook trigger, waiting or in flight, was received over an hour ago |
 | `TailStateAttributionLookupsFailing` | Audit log lookups keep failing, so changes show "actor unknown" in History and digests say "Attribution unavailable" |
 | `TailStateStoragePressureHigh`, `TailStateStoragePressureCritical` | Used database bytes exceed 80% or 95% of the budget (TailState also sends a [notice](operations.md#storage-pressure-notices) at the same thresholds) |
 | `TailStateStorageLimitNotEnforced` | `tailstate_storage_limit_enforced == 0`: the database needs compaction |

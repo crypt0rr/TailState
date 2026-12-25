@@ -5,6 +5,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"syscall"
 )
@@ -22,10 +23,36 @@ type ServiceLock struct {
 // ErrServiceRunning reports that another process holds the service lock.
 var ErrServiceRunning = errors.New("TailState appears to be running against this database (its service lock is held); stop the service and retry")
 
+// openLockFile opens the owner-only lock file at lockPath, creating it if
+// necessary. A root run also gives it the owner and group of the database at
+// path, or the service account that owns the database could not open the lock
+// and would not start. That happens as soon as the file is open, so it also
+// holds for a command that fails later, and it repairs a lock file that an
+// earlier root run left owned by root. A failure is only logged: it must not
+// keep a service that runs as root from starting.
+func openLockFile(lockPath, path string) (*os.File, error) {
+	flags := os.O_RDWR | os.O_CREATE
+	root := os.Geteuid() == 0
+	if root {
+		// Root must only ever change the lock file itself.
+		flags |= syscall.O_NOFOLLOW
+	}
+	file, err := os.OpenFile(lockPath, flags, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if root {
+		if err := matchOwner(file, path); err != nil {
+			slog.Warn("lock file does not have the owner of the database; the service account may be unable to open it", "file", lockPath, "error", err)
+		}
+	}
+	return file, nil
+}
+
 // LockService acquires the service lock for the database at path, creating
 // the owner-only lock file beside it if necessary.
 func LockService(path string) (*ServiceLock, error) {
-	file, err := os.OpenFile(serviceLockPath(path), os.O_RDWR|os.O_CREATE, 0o600)
+	file, err := openLockFile(serviceLockPath(path), path)
 	if err != nil {
 		return nil, fmt.Errorf("open service lock: %w", err)
 	}
@@ -76,7 +103,7 @@ func LockMaintenanceExclusive(path string) (*MaintenanceLock, error) {
 }
 
 func lockMaintenance(path string, how int) (*MaintenanceLock, error) {
-	file, err := os.OpenFile(maintenanceLockPath(path), os.O_RDWR|os.O_CREATE, 0o600)
+	file, err := openLockFile(maintenanceLockPath(path), path)
 	if err != nil {
 		return nil, fmt.Errorf("open maintenance lock: %w", err)
 	}

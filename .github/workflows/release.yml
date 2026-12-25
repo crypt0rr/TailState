@@ -65,9 +65,8 @@ jobs:
         with:
           persist-credentials: false
       # Digest-pinned builder images, updated by Renovate (customManagers in
-      # renovate.json). binfmt is qemu-v10.2.3, the tag that
-      # tonistiigi/binfmt:latest pointed to when pinned; BuildKit is v0.33.1,
-      # the buildx-stable-1 default at the same time.
+      # renovate.json) instead of following the moving default tags
+      # tonistiigi/binfmt:latest and moby/buildkit:buildx-stable-1.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0

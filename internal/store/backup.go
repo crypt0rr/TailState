@@ -39,7 +39,9 @@ var backupBeforeRename func(tempPath string) error
 // database, and a WAL reader does not block the service's writer. The master
 // key is verified first so a snapshot is only taken from the database that
 // key protects, and the copy is integrity-checked and key-checked before it
-// is published. A partial snapshot is removed on any failure.
+// is published. A partial snapshot is removed on any failure, including a
+// canceled ctx. A snapshot left by a run that was killed is not removed by
+// later runs: backups take no lock, so another one may still be writing it.
 func Backup(ctx context.Context, path string, box *secret.Box, out string) (BackupResult, error) {
 	var result BackupResult
 	if box == nil {
@@ -149,6 +151,11 @@ func Backup(ctx context.Context, path string, box *secret.Box, out string) (Back
 		if err := backupBeforeRename(tempPath); err != nil {
 			return result, err
 		}
+	}
+	// Syncing and hashing do not watch ctx. An interrupt during them is honored
+	// here; once the snapshot is published, its checksum is written as well.
+	if err := ctx.Err(); err != nil {
+		return result, fmt.Errorf("publish backup: %w", err)
 	}
 	// Recheck immediately before publishing so a target created while the
 	// snapshot was being written is never replaced.

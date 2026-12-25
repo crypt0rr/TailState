@@ -347,7 +347,7 @@ func TestServicesWithoutTitleKeyReceiveNoParams(t *testing.T) {
 			t.Fatalf("%s did not receive the title in the body: %v", serviceURL, requests)
 		}
 	}
-	// Shoutrrr v0.22.0 ignores reserved parameters absent from a service.
+	// Shoutrrr ignores reserved parameters absent from a service.
 	// Verify that passing a title still cannot deliver it for WeCom.
 	mock := &mockProviders{}
 	sender, err := shoutrrr.CreateSenderWithOptions(types.SenderOptions{HTTPClient: &http.Client{Transport: mock}, Timeout: time.Second}, wecomURL)

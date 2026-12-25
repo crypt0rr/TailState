@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/crypt0rr/tailstate/internal/secret"
 )
@@ -34,6 +35,10 @@ func serviceLockPath(path string) string { return path + ".lock" }
 
 func maintenanceLockPath(path string) string { return path + ".maintenance.lock" }
 
+// compactTempPrefix starts the name of every temporary copy Compact writes
+// beside the database, and of the rollback journal SQLite keeps for it.
+const compactTempPrefix = ".tailstate-compact-"
+
 // ErrMaintenanceBusy reports that admin compact and admin reset are running
 // against the same database at once. Whichever command finds the maintenance
 // lock held refuses instead of waiting.
@@ -53,15 +58,17 @@ var compactBeforeReplace func(tempPath string) error
 // It also holds the maintenance lock exclusively from before the copy until
 // the replacement is in place, so an admin reset cannot write its token into
 // the file that the rename discards; such a reset fails with ErrMaintenanceBusy
-// instead. When the process runs as root, the replacement keeps the owner and
-// group of the original file.
+// instead. When the process runs as root, the replacement and both lock files
+// keep the owner and group of the original file.
 //
 // The copy is written next to the database with VACUUM INTO (no temporary
 // directory is needed, which matters on a read-only container root), checked
 // for integrity and the master key, and then renamed over the original after
 // the source connection has checkpointed and removed its WAL. Until that
 // rename the original file is untouched, so a failure at any earlier step
-// leaves the database exactly as it was.
+// leaves the database exactly as it was. Canceling ctx is such a failure: the
+// copy is removed and the original stays. A copy left by an earlier run that
+// was killed is removed first.
 func Compact(ctx context.Context, path string, box *secret.Box, options CompactOptions) (CompactResult, error) {
 	var result CompactResult
 	if err := requireDatabase(path); err != nil {
@@ -99,7 +106,11 @@ func Compact(ctx context.Context, path string, box *secret.Box, options CompactO
 			return result, fmt.Errorf("enable incremental auto-vacuum: %w", err)
 		}
 	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".tailstate-compact-*.db")
+	// Only a compaction that was killed leaves its copy behind. This run holds
+	// both locks, so no other compaction can still be writing one, and the new
+	// copy can use the space.
+	removeStaleCompactFiles(filepath.Dir(path))
+	temp, err := os.CreateTemp(filepath.Dir(path), compactTempPrefix+"*.db")
 	if err != nil {
 		return result, fmt.Errorf("create compacted database: %w", err)
 	}
@@ -140,6 +151,11 @@ func Compact(ctx context.Context, path string, box *secret.Box, options CompactO
 			return result, err
 		}
 	}
+	// The steps since the copy do not watch ctx, so an interrupt during them is
+	// honored here, the last point at which the original is still in place.
+	if err := ctx.Err(); err != nil {
+		return result, fmt.Errorf("replace database: %w", err)
+	}
 	// A root run creates the copy as root. Give it the original owner and
 	// group first, or the service account that owns the database (a systemd
 	// DynamicUser, for example) cannot open it after the rename. A failed chown
@@ -153,6 +169,9 @@ func Compact(ctx context.Context, path string, box *secret.Box, options CompactO
 		return result, fmt.Errorf("replace database: %w", err)
 	}
 	replaced = true
+	// The compaction has happened: finish it and report its result, even when
+	// an interrupt arrives now.
+	ctx = context.WithoutCancel(ctx)
 	syncDirectory(filepath.Dir(path))
 	if err := os.Chmod(path, 0o600); err != nil {
 		return result, err
@@ -182,6 +201,22 @@ func Compact(ctx context.Context, path string, box *secret.Box, options CompactO
 		return result, fmt.Errorf("read database file size: %w", err)
 	}
 	return result, nil
+}
+
+// removeStaleCompactFiles deletes the temporary copies, and their journals,
+// that earlier compactions left in dir. The caller must hold the exclusive
+// maintenance lock. It is best effort: a file that cannot be removed only
+// wastes space.
+func removeStaleCompactFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), compactTempPrefix) {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
 }
 
 func readPageStats(ctx context.Context, st *Store, pageSize, pages, free *int64) error {

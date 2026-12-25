@@ -402,6 +402,15 @@ func openExisting(command string) (*store.Store, error) {
 	return st, nil
 }
 
+// interruptContext returns the context for an admin command that must clean up
+// when it is interrupted. SIGINT and SIGTERM cancel it instead of killing the
+// process, so the command returns an error and its deferred cleanup runs. A
+// repeated signal has no further effect, so it cannot cut that cleanup short.
+// The caller must call stop.
+func interruptContext() (ctx context.Context, stop context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+}
+
 func adminReset() error {
 	// Reset must work while serve is running and must never create or
 	// migrate a database (a mistyped data directory or a newer image would
@@ -458,6 +467,10 @@ func adminRekey(args []string) error {
 		}
 		return fmt.Errorf("admin rekey database: %w", err)
 	}
+	// An interrupt either stops the rotation before it commits, or comes too
+	// late and is ignored. The exit code then always tells which key applies.
+	ctx, stop := interruptContext()
+	defer stop()
 	// A running service keeps the old key in memory and would seal new
 	// values under it after the rotation commits, so rekey refuses to run
 	// while the service holds its lock, like admin compact.
@@ -471,7 +484,7 @@ func adminRekey(args []string) error {
 		return err
 	}
 	defer st.Close()
-	if err := st.Rekey(context.Background(), newBox); err != nil {
+	if err := st.Rekey(ctx, newBox); err != nil {
 		return err
 	}
 	fmt.Printf("TailState master key rotated successfully. Replace the configured key file with %s before restarting the service.\n", *newKeyFile)
@@ -499,7 +512,9 @@ func adminBackup(args []string) error {
 	if err != nil {
 		return fmt.Errorf("admin backup master key: %w", err)
 	}
-	result, err := store.Backup(context.Background(), config.DatabasePath(), box, *out)
+	ctx, stop := interruptContext()
+	defer stop()
+	result, err := store.Backup(ctx, config.DatabasePath(), box, *out)
 	if err != nil {
 		return fmt.Errorf("admin backup: %w", err)
 	}
@@ -525,7 +540,9 @@ func adminCompact(args []string) error {
 	if err != nil {
 		return fmt.Errorf("admin compact master key: %w", err)
 	}
-	result, err := store.Compact(context.Background(), config.DatabasePath(), box, store.CompactOptions{IncrementalVacuum: *incremental})
+	ctx, stop := interruptContext()
+	defer stop()
+	result, err := store.Compact(ctx, config.DatabasePath(), box, store.CompactOptions{IncrementalVacuum: *incremental})
 	if err != nil {
 		return fmt.Errorf("admin compact: %w", err)
 	}

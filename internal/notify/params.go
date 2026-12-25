@@ -31,8 +31,8 @@ const (
 )
 
 // serviceParams is the per-service allowlist of Shoutrrr config keys
-// TailState passes with a message, derived from the pinned Shoutrrr release
-// (v0.22.0). Shoutrrr ignores undeclared reserved parameters and rejects
+// TailState passes with a message, derived from the Shoutrrr release pinned in
+// go.mod. Shoutrrr ignores undeclared reserved parameters and rejects
 // other unknown keys. Nothing outside this list is passed, and
 // TestServiceParamAllowlistMatchesShoutrrrKeys fails when a dependency update
 // drops or renames a listed key.

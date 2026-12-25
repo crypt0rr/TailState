@@ -140,12 +140,15 @@ pre_restore_path="$archive_dir/$pre_restore_name"
 # or restarts fails. A healthy restore therefore takes about 30 seconds.
 restore_health_timeout=120
 restore_health_grace=35
+# Why the last wait failed, for the message to the operator.
+health_problem=""
 wait_for_service_health() {
     local started="$SECONDS" deadline=$((SECONDS + restore_health_timeout)) state health
-    echo "waiting up to ${restore_health_timeout}s for $service to report healthy" >&2
+    echo "waiting up to ${restore_health_timeout}s for $service to report healthy; the data was restored, and the previous data is in $pre_restore_path" >&2
     while (( SECONDS < deadline )); do
         state="$(docker inspect --format '{{.State.Status}}' "$container" 2>/dev/null || true)"
         if [[ "$state" != running ]]; then
+            health_problem="it did not keep running (container state: ${state:-unknown})"
             return 1
         fi
         if (( SECONDS - started < restore_health_grace )); then
@@ -156,33 +159,56 @@ wait_for_service_health() {
         case "$health" in
             healthy) return 0 ;;
             starting) sleep 2 ;;
-            *) return 1 ;;
+            "") health_problem="it has no Docker health check"; return 1 ;;
+            *) health_problem="its health check reports $health"; return 1 ;;
         esac
     done
+    health_problem="its health check did not pass within ${restore_health_timeout}s"
     return 1
 }
 
+# Set once the pre-restore archive is complete, so every later message can say
+# where the previous data is.
+pre_restore_created=false
+# Set once the data volume has been replaced. A signal, such as Ctrl-C or a lost
+# SSH session, also runs the EXIT trap, with the status of the last command that
+# finished. Only this flag proves that a status of 0 means a complete restore.
+data_restored=false
 restart() {
     local status=$?
     trap - EXIT
+    if [[ "$status" -eq 0 && "$data_restored" != true ]]; then
+        status=1
+    fi
+    # A service that does not come up after the data volume has been replaced is
+    # not a failed restore, and restoring again would not help, so the messages
+    # keep the two apart.
     if [[ "$status" -eq 0 && "$running" == "true" ]]; then
         if ! docker compose start "$service" >/dev/null; then
-            echo "restore failed, and $service could not be restarted" >&2
+            # Some Docker versions start a container without its published port
+            # after a start that failed on that port, so name the command that
+            # recreates it.
+            echo "The data was restored, but $service could not be started. Do not restore again: fix the error above (for example a port that is already in use), then start it with: docker compose up -d --force-recreate $service" >&2
             status=1
         elif ! wait_for_service_health; then
             # Stop the instance so a crash-looping service does not keep
             # restarting against the restored data.
             docker compose stop "$service" >/dev/null 2>&1 || true
-            echo "restore replaced the data, but $service did not report healthy: master key or database mismatch? Check that the master key file for $service is the key the archive was taken with. Pre-restore backup: $pre_restore_path" >&2
+            echo "The data was restored, but $service did not report healthy: $health_problem. It is now stopped. Before you restore again, look for the cause with: docker compose logs $service. One possible cause is a master key file that is not the key the archive was taken with." >&2
             status=1
         fi
-    elif [[ "$status" -ne 0 ]]; then
+    elif [[ "$status" -ne 0 && "$pre_restore_created" == true ]]; then
         echo "restore failed; $service was left stopped so the data volume can be inspected or recovered from the pre-restore archive" >&2
+    elif [[ "$status" -ne 0 ]]; then
+        echo "restore failed before the data volume was changed; $service was not started again" >&2
     fi
     # Print the summary only after the restart and health verification, so a
     # service that does not come up never follows a success line.
     if [[ "$status" -eq 0 ]]; then
         printf 'Restored %s into the %s data volume.\nPre-restore backup: %s\n' "$archive" "$service" "$pre_restore_path"
+        echo "The password, sessions, API tokens, and notification destinations are again those of the backup; see \"What a restore brings back\" in docs/operations.md."
+    elif [[ "$pre_restore_created" == true ]]; then
+        echo "Pre-restore backup: $pre_restore_path" >&2
     fi
     exit "$status"
 }
@@ -198,6 +224,7 @@ docker run --rm \
     --volume "$archive_dir:/backup" \
     "$backup_image" \
     sh -ec 'umask 077; tar czf "/backup/$1" -C /data .; chown "$2:$3" "/backup/$1"' -- "$pre_restore_name" "$host_uid" "$host_gid"
+pre_restore_created=true
 (
     cd "$archive_dir"
     sha256sum "$pre_restore_name" >"$pre_restore_name.sha256"
@@ -257,3 +284,4 @@ docker run --rm \
         phase=3
         rm -rf "$restore_dir" "$previous_dir"
     ' -- "$archive_name"
+data_restored=true

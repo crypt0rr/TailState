@@ -38,9 +38,19 @@ rollback requires restoring the backup taken before the upgrade. See
 - A ledger checkpoint whose notification was dead-lettered, or that went to a destination you have since replaced, is sent again at the next six-hour interval even when the ledger has not moved. A delivered checkpoint is still not sent twice unless you turn on the repeat. A checkpoint sent by 0.20.x does not record its destination or delivery, so it is not sent again (#403).
 - `tailstate evidence checkpoint` shows whether the last checkpoint is pending, delivered, failed, or unknown, instead of only that it was queued (#403).
 - Choose the correct automatic message format for `mqtts` and `xmpps` (plain text) and `hangouts` (Slack mrkdwn) destinations, which received raw Markdown before (#411).
+- `scripts/restore.sh` tells a service that did not start apart from a failed restore, names what it observed, offers the master key as only one possible cause, and prints the path of the pre-restore archive on every failure after that archive was made (#412).
+- `scripts/restore.sh` no longer reports an interrupted restore (Ctrl-C, SIGTERM, or a lost SSH session) as complete, and no longer starts the service in that case; it reports a failed restore and leaves the service stopped (#412).
+- Interrupting `admin compact` or `admin backup` with Ctrl-C or SIGTERM no longer leaves a full copy of the database behind; the command removes it and exits with code 1. An interrupted `admin rekey` stops before it commits, or completes (#413).
+- `admin compact` removes the temporary copies that an earlier, killed compaction left in the data directory (#413).
+- Admin commands run as root give the lock files the owner of the database, so they no longer keep the service from starting, and they repair lock files that an earlier release left owned by root (#413).
 
 ### Documentation
 - Correct the documented field path for muting a posture attribute to `postureAttributes.attributes.custom:tier`. A rule with the old path was accepted but never matched (#408).
+- Describe what a restore brings back (revoked API tokens, old sessions, the old password, and removed notification destinations), how to take that access away again, and why ledger checkpoints sent after the backup can fail the audit (#414).
+- Correct the README example image tag, state that every notification service except `generic`, `logger`, and Google Chat rejects unknown URL options, and explain that `skiptlsverify` has no effect for services with an HTTP API (#414).
+
+### Maintenance
+- Check in CI that the README example image tag equals `.env.example`, and read the documented linter versions from the CI workflow (#414).
 
 ## [0.20.5] - 2026-12-25
 

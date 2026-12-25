@@ -31,22 +31,27 @@ func (e *Engine) processDurableTriggers(ctx context.Context, client *tailscale.C
 	// of their collectors, so overlapping webhook scopes poll each collector at
 	// most once. Outcomes stay per collector: each claim is completed or
 	// retried only on the collectors it requested.
+	claims := make([]store.WebhookTrigger, 0, len(triggers))
 	scopes := make([][]string, 0, len(triggers))
 	for _, trigger := range triggers {
+		if e.unstored.missing(unionScopes(trigger.Collectors)) {
+			// The last results of a collector it requested were refused, and
+			// that collector is polled every collectorRetryInterval until they
+			// are stored. Polling it in between would only add requests, so the
+			// trigger waits for a later turn.
+			e.finishClaimedTriggers(ctx, []store.WebhookTrigger{trigger}, false, trigger.Attempts)
+			continue
+		}
+		claims = append(claims, trigger)
 		scopes = append(scopes, trigger.Collectors)
 	}
-	collectors := unionScopes(scopes...)
-	if e.awaitsStoredPoll(ctx, settings.Generation, collectors) {
-		// The results of these collectors were refused moments ago and their own
-		// retry is coming. Polling them once more in between would only add
-		// requests, so the triggers wait for a later turn.
-		for _, claim := range triggers {
-			e.finishClaimedTriggers(ctx, []store.WebhookTrigger{claim}, false, claim.Attempts, collectorRetryInterval)
-		}
+	if len(claims) == 0 {
 		return true
 	}
-	outcome := e.pollWithOutcomes(ctx, client, settings, collectors, true, webhookTriggerIDs(triggers)...)
-	e.finishPolledTriggers(ctx, triggers, outcome)
+	outcome := e.pollWithOutcomes(ctx, client, settings, unionScopes(scopes...), true, webhookTriggerIDs(claims)...)
+	for _, claim := range claims {
+		e.finishClaimedTriggers(ctx, []store.WebhookTrigger{claim}, outcome.succeeds(claim.Collectors), claim.Attempts)
+	}
 	return true
 }
 
@@ -81,7 +86,9 @@ func (e *Engine) processFastTriggers(ctx context.Context, client *tailscale.Clie
 		return false
 	}
 	outcome := e.pollWithOutcomes(ctx, client, settings, unionScopes(scopes...), true, webhookTriggerIDs(claims)...)
-	e.finishPolledTriggers(ctx, claims, outcome)
+	for _, claim := range claims {
+		e.finishClaimedTriggers(ctx, []store.WebhookTrigger{claim}, outcome.succeeds(claim.Collectors), claim.Attempts)
+	}
 	return true
 }
 
@@ -114,24 +121,10 @@ func unionScopes(scopes ...[]string) []string {
 	return normalizeCollectors(union)
 }
 
-// finishPolledTriggers finishes each claim against only the collectors it
-// requested. While the database does not accept results, a retry of a trigger
-// waits at least as long as the collectors do, so it cannot poll them earlier.
-func (e *Engine) finishPolledTriggers(ctx context.Context, claims []store.WebhookTrigger, outcome pollOutcome) {
-	var minDelay time.Duration
-	if outcome.unstored {
-		minDelay = collectorRetryInterval
-	}
-	for _, claim := range claims {
-		e.finishClaimedTriggers(ctx, []store.WebhookTrigger{claim}, outcome.succeeds(claim.Collectors), claim.Attempts, minDelay)
-	}
-}
-
 // finishClaimedTriggers persists the result against the exact lease returned
 // by the claim operation. This fences a slow worker after its lease expires
-// and another worker starts a newer attempt for the same trigger. A failed
-// trigger is retried with backoff, but not before minDelay when one is given.
-func (e *Engine) finishClaimedTriggers(ctx context.Context, claims []store.WebhookTrigger, success bool, attempts int, minDelay ...time.Duration) {
+// and another worker starts a newer attempt for the same trigger.
+func (e *Engine) finishClaimedTriggers(ctx context.Context, claims []store.WebhookTrigger, success bool, attempts int) {
 	if len(claims) == 0 {
 		return
 	}
@@ -147,11 +140,7 @@ func (e *Engine) finishClaimedTriggers(ctx context.Context, claims []store.Webho
 	if attempts <= 0 {
 		attempts = 1
 	}
-	delay := retryDelay(attempts)
-	if len(minDelay) > 0 {
-		delay = max(delay, minDelay[0])
-	}
-	if err := e.store.RetryClaimedWebhookTriggers(bookkeepingCtx, claims, time.Now().Add(delay), "collector reconciliation failed"); err != nil {
+	if err := e.store.RetryClaimedWebhookTriggers(bookkeepingCtx, claims, time.Now().Add(retryDelay(attempts)), "collector reconciliation failed"); err != nil {
 		slog.Error("retry durable webhook triggers", "trigger_ids", ids, "error", err)
 	}
 }

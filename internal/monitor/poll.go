@@ -24,8 +24,6 @@ type pollOutcome struct {
 	// interrupted marks a poll that shutdown stopped before every collector had
 	// answered. Nothing it collected is stored, so it reconciles no trigger.
 	interrupted bool
-	// unstored marks a poll whose results the database did not accept.
-	unstored bool
 }
 
 // succeeds reports whether a trigger that requested collectors is reconciled
@@ -199,7 +197,6 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 			return outcome
 		}
 		slog.Error("apply collected inventory", "error", err)
-		outcome.unstored = true
 		e.recordUnstoredResults(ctx, settings.Generation, results, err, messages)
 		if retryErr := e.setNextPoll(ctx, settings.Generation, polled, time.Now().Add(collectorRetryInterval)); retryErr != nil {
 			slog.Error("schedule collector retry after apply failure", "error", retryErr)

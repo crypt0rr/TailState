@@ -5,13 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/nicholas-fedor/shoutrrr/pkg/format"
+	"github.com/nicholas-fedor/shoutrrr/pkg/router"
 
 	"github.com/crypt0rr/tailstate/internal/model"
 )
@@ -57,6 +63,191 @@ func TestDigestFitsEveryServiceBudget(t *testing.T) {
 	}
 }
 
+// serviceURLs has a destination URL for every service of the pinned Shoutrrr
+// that sends over HTTP, so mockProviders can answer it.
+var serviceURLs = map[string]string{
+	"bark":          "bark://:devicekey@bark.example",
+	"discord":       discordURL,
+	"generic":       "generic://hooks.example.com/hook",
+	"googlechat":    googleChatURL,
+	"gotify":        gotifyURL,
+	"hangouts":      strings.Replace(googleChatURL, "googlechat://", "hangouts://", 1),
+	"homeassistant": "homeassistant://token@ha.example",
+	"ifttt":         "ifttt://key/?events=event",
+	"join":          "join://shoutrrr:apikey@join/?devices=device",
+	"lark":          "lark://open.larksuite.com/token",
+	"matrix":        "matrix://:token@matrix.example/?rooms=!room:matrix.example",
+	"mattermost":    "mattermost://mattermost.example/token",
+	"notifiarr":     "notifiarr://apikey?channel=123456789",
+	"ntfy":          ntfyURL,
+	"opsgenie":      "opsgenie://api.opsgenie.com/eb243592-faa2-4ba2-a551q-1afdf565c889",
+	"pagerduty":     "pagerduty://events.pagerduty.com/eb243592faa24ba2a5511afdf565c889",
+	"pushbullet":    pushbulletURL,
+	"pushover":      pushoverURL,
+	"rocketchat":    "rocketchat://rocketchat.example/token/token2",
+	"signal":        "signal://signal.example:8080/+18005550100/+18005550101",
+	"signalgrid":    "signalgrid://clientkey@channel",
+	"slack":         slackURL,
+	"teams":         teamsURL,
+	"telegram":      telegramURL,
+	"twilio":        "twilio://AC" + strings.Repeat("0", 32) + ":token@+18005550100/+18005550101",
+	"wecom":         wecomURL,
+	"zulip":         "zulip://bot%40example.com:key@zulip.example/?stream=ops&topic=alerts",
+}
+
+// nonHTTPServices have no message limit of their own in the pinned Shoutrrr.
+// MQTT reports the broker's (see TestMessageOverBrokerLimitIsPermanent).
+var nonHTTPServices = []string{"logger", "mqtt", "mqtts", "smtp", "xmpp", "xmpps"}
+
+// TestServiceURLsCoverEveryShoutrrrService fails when a dependency update
+// adds a service, so its message limit is checked before it is relied on.
+func TestServiceURLsCoverEveryShoutrrrService(t *testing.T) {
+	registered := (&router.ServiceRouter{}).ListServices()
+	for _, scheme := range registered {
+		if _, ok := serviceURLs[scheme]; !ok && !slices.Contains(nonHTTPServices, scheme) {
+			t.Errorf("Shoutrrr service %q has no URL here; check its message limit and add one", scheme)
+		}
+	}
+	for scheme := range serviceMessageLimits {
+		if _, ok := serviceURLs[scheme]; !ok || !slices.Contains(registered, scheme) {
+			t.Errorf("budgeted service %q is not covered (registered: %t)", scheme, slices.Contains(registered, scheme))
+		}
+	}
+}
+
+// sendToMock sends message through the pinned Shoutrrr to a mock transport
+// and returns the requests the provider received.
+func sendToMock(serviceURL string, message Prepared) ([]captured, error) {
+	mock := &mockProviders{}
+	err := senderWithTransport(mock).SendPrepared(context.Background(), serviceURL, message)
+	return mock.all(), err
+}
+
+// TestMaximumSizeMessagesAreAccepted sends the largest message TailState
+// produces for every service through the pinned Shoutrrr. A budget above a
+// limit Shoutrrr enforces loses that alert, so an update that lowers a limit
+// must fail here instead of in production. A title set in the URL is added by
+// Shoutrrr and counts against the same limit for some services.
+func TestMaximumSizeMessagesAreAccepted(t *testing.T) {
+	changes := make([]model.Change, 0, 500)
+	for i := range 500 {
+		changes = append(changes, model.Change{Kind: "changed", Collector: "devices", ResourceID: fmt.Sprint(i), Name: fmt.Sprintf("server-%03d", i), Fields: []model.FieldChange{
+			set("clientVersion", fmt.Sprintf("1.80.%d", i), "1.82.1"),
+		}})
+	}
+	digest := Context{Tailnet: "example.com", PublicURL: "https://tailstate.example"}.Digest(DigestInput{BatchID: 9, ObservedAt: testObservedAt, Changes: changes})
+	for scheme, base := range serviceURLs {
+		urls := map[string]string{"": base}
+		resolver := format.NewPropKeyResolver(shoutrrrConfig(t, scheme))
+		if slices.Contains(resolver.QueryFields(), paramTitle) {
+			separator := "?"
+			if strings.Contains(base, "?") {
+				separator = "&"
+			}
+			urls[" with a title"] = base + separator + "title=" + url.QueryEscape(strings.Repeat("Ops alerts ", 18)+"end")
+		}
+		for name, serviceURL := range urls {
+			t.Run(scheme+name, func(t *testing.T) {
+				limit := MessageLimit(serviceURL)
+				// The plain format makes Shoutrrr check Telegram's limit, which
+				// it leaves to Telegram for an HTML message.
+				for _, override := range []string{FormatAuto, FormatPlain} {
+					prepared := PrepareMessage(digest, serviceURL, override)
+					if size := len(prepared.Title) + len(prepared.Message()); size < min(limit, digestBudget)*8/10 || size > limit {
+						t.Fatalf("the digest is %d bytes, so it does not test the limit of %d", size, limit)
+					}
+					requests, err := sendToMock(serviceURL, prepared)
+					if err != nil {
+						t.Fatalf("a %d-byte digest was rejected: %v", len(prepared.Message()), err)
+					}
+					if !slices.ContainsFunc(requests, func(r captured) bool { return strings.Contains(r.body+r.query, "omitted") }) {
+						t.Fatalf("the digest did not reach the provider: %v", requests)
+					}
+				}
+				// A digest drops whole lines, so it is a little smaller than the
+				// limit. A single line of ASCII reaches it exactly, in bytes and
+				// in characters.
+				exact := strings.Repeat("x", limit)
+				requests, err := sendToMock(serviceURL, Prepared{Text: exact})
+				if err != nil {
+					t.Fatalf("a message of exactly %d bytes was rejected: %v", limit, err)
+				}
+				if sent := strings.Count(requests[len(requests)-1].body, "x"); titleInBody[scheme] && sent < limit {
+					t.Fatalf("the last request holds %d of %d bytes", sent, limit)
+				}
+			})
+		}
+	}
+}
+
+// TestLocalSizeErrorsArePermanent sends every service a message over all the
+// limits the pinned Shoutrrr checks itself. A size error that is not
+// recognised would be retried for 24 hours, and because deliveries to a
+// destination go out in order, it would hold back every later alert.
+func TestLocalSizeErrorsArePermanent(t *testing.T) {
+	limited := []string{"lark", "pagerduty", "telegram", "twilio", "wecom", "zulip"}
+	for scheme, serviceURL := range serviceURLs {
+		t.Run(scheme, func(t *testing.T) {
+			// fitted skips TailState's own budget.
+			requests, err := sendToMock(serviceURL, Prepared{Text: strings.Repeat("x", 600*1024), fitted: true})
+			if err == nil && !slices.Contains(limited, scheme) {
+				return // The service leaves its limit to the provider.
+			}
+			if !IsPermanent(err) || SafeDeliveryError(err) != messageTooLargeReason {
+				t.Fatalf("permanent=%t reason=%q after %d requests: %v", IsPermanent(err), SafeDeliveryError(err), len(requests), err)
+			}
+		})
+	}
+	topicURL := "zulip://bot%40example.com:key@zulip.example/?stream=ops&topic=" + strings.Repeat("t", 61)
+	if _, err := sendToMock(topicURL, Prepared{Text: "short"}); !IsPermanent(err) || SafeDeliveryError(err) != messageTooLargeReason {
+		t.Fatalf("long Zulip topic: permanent=%t reason=%q: %v", IsPermanent(err), SafeDeliveryError(err), err)
+	}
+}
+
+// TestSizeErrorReasonIgnoresEarlierRequests covers Zulip, which asks the
+// server for its limits first: a refused lookup is not why the message failed.
+func TestSizeErrorReasonIgnoresEarlierRequests(t *testing.T) {
+	sender := senderWithTransport(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	}))
+	err := sender.SendPrepared(context.Background(), serviceURLs["zulip"], Prepared{Text: strings.Repeat("x", 10001), fitted: true})
+	if !IsPermanent(err) || SafeDeliveryError(err) != messageTooLargeReason {
+		t.Fatalf("permanent=%t reason=%q: %v", IsPermanent(err), SafeDeliveryError(err), err)
+	}
+}
+
+// TestMessageOverBrokerLimitIsPermanent runs a broker that announces a
+// maximum packet size smaller than the message. Shoutrrr then rejects the
+// message without publishing it.
+func TestMessageOverBrokerLimitIsPermanent(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				if _, err := conn.Read(make([]byte, 4096)); err != nil {
+					return
+				}
+				// CONNACK: success, with a Maximum Packet Size (0x27) of 64 bytes.
+				_, _ = conn.Write([]byte{0x20, 8, 0, 0, 5, 0x27, 0, 0, 0, 64})
+				_, _ = io.Copy(io.Discard, conn)
+			}()
+		}
+	}()
+	err = New().Send(context.Background(), "mqtt://"+listener.Addr().String()+"/tailstate?disabletls=yes", strings.Repeat("x", 100))
+	if !IsPermanent(err) || SafeDeliveryError(err) != messageTooLargeReason {
+		t.Fatalf("permanent=%t reason=%q: %v", IsPermanent(err), SafeDeliveryError(err), err)
+	}
+}
+
 func TestDigestMarksFieldsDroppedAtTheBudget(t *testing.T) {
 	fields := make([]model.FieldChange, 100)
 	for i := range fields {
@@ -74,8 +265,18 @@ func TestMessageLimitParsesSchemes(t *testing.T) {
 		"TELEGRAM://token@telegram":         4096,
 		"pushover://shoutrrr:token@user":    1024,
 		"discord://token@id":                6000,
-		"generic://example.com/hook":        digestBudget,
-		"not a url":                         digestBudget,
+		"wecom://key":                       2048,
+		"twilio://sid:token@+1555/+1556":    1500,
+		// A title in the URL is added to the body, so it is reserved.
+		"twilio://sid:token@+1555/+1556?Title=Server+Alert": 1500 - 14,
+		"zulip://bot:key@zulip.example/?stream=ops&title=T": 10000 - 3,
+		"telegram://token@telegram?chats=1&title=%C3%A9":    4096 - 4,
+		// Pushover limits its title separately from the body.
+		"pushover://shoutrrr:token@user/?title=Server+Alert": 1024,
+		// A title longer than the budget must not turn fitting off.
+		"twilio://sid:token@+1555/+1556?title=" + strings.Repeat("t", 2000): 1,
+		"generic://example.com/hook":                                        digestBudget,
+		"not a url":                                                         digestBudget,
 	} {
 		if got := MessageLimit(raw); got != want {
 			t.Errorf("MessageLimit(%q)=%d, want %d", raw, got, want)

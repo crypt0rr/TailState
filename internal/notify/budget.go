@@ -12,23 +12,36 @@ import (
 
 // serviceMessageLimits are the per-message size budgets, in bytes, that the
 // pinned Shoutrrr services (or their providers) accept. Shoutrrr rejects an
-// oversized Telegram, Lark, WeCom, or Zulip message before sending it, and
-// providers such as Pushover reject long bodies; without fitting, a large
-// digest would be retried for 24 hours and then dead-lettered.
+// oversized Telegram, Lark, Twilio, WeCom, or Zulip message before sending
+// it, and providers such as Pushover reject long bodies. Most limits count
+// characters or UTF-16 units, of which a text never has more than bytes.
+// TestMaximumSizeMessagesAreAccepted sends a message of each budget through
+// the pinned Shoutrrr, so an update that lowers a limit fails there.
 var serviceMessageLimits = map[string]int{
 	"telegram":   4096,
 	"lark":       4096,
-	"wecom":      4096,
+	"wecom":      2048,
 	"ntfy":       4096,
 	"rocketchat": 5000,
 	"discord":    6000, // sent as embeds of at most 2000 characters, 6000 in total
 	"zulip":      10000,
 	"pushover":   1024,
 	"mattermost": 16383,
+	"twilio":     1500, // a margin below the 1600 characters an SMS body may have
 }
 
-// MessageLimit returns the message budget for a Shoutrrr service URL. Unknown
-// services use the default digest budget.
+// titleInBody are the services with a budget above that count a title against
+// the same limit as the body. Shoutrrr adds a title set in the destination
+// URL after TailState has fitted the message, so MessageLimit reserves it.
+var titleInBody = map[string]bool{"discord": true, "mattermost": true, "telegram": true, "twilio": true, "zulip": true}
+
+// titleSeparatorBytes is the longest separator Shoutrrr writes between a
+// title and the body: Zulip's blank line.
+const titleSeparatorBytes = len("\n\n")
+
+// MessageLimit returns the message budget for a Shoutrrr service URL, less
+// the room for a title the URL adds to the body. Unknown services use the
+// default digest budget.
 func MessageLimit(serviceURL string) int {
 	scheme, _, found := strings.Cut(strings.TrimSpace(serviceURL), "://")
 	if !found {
@@ -38,10 +51,17 @@ func MessageLimit(serviceURL string) int {
 	if base, _, ok := strings.Cut(scheme, "+"); ok {
 		scheme = base
 	}
-	if limit, ok := serviceMessageLimits[scheme]; ok {
-		return limit
+	limit, ok := serviceMessageLimits[scheme]
+	if !ok {
+		return digestBudget
 	}
-	return digestBudget
+	if titleInBody[scheme] {
+		if title := parseDestination(serviceURL).query[paramTitle]; title != "" {
+			// A budget of zero would disable fitting (see FitMessageFor).
+			limit = max(limit-len(title)-titleSeparatorBytes, 1)
+		}
+	}
+	return limit
 }
 
 const (

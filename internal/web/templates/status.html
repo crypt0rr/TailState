@@ -36,6 +36,7 @@
     {{- end}}{{end}}
   </section>
 </div>
+{{with .UnstoredResults}}<div class="error" role="alert"><strong>Poll results cannot be stored: {{.Reason}}.</strong> Changes are not recorded or notified while this lasts. It started {{template "when" (when .Since $.Now)}}, and the last attempt was {{template "when" (when .Last $.Now)}}. TailState tries again every 30 seconds; the log shows the database error.</div>{{end}}
 {{if .Status.BaselineDegraded}}<p class="notice" role="status">{{.Status.BaselineReason}}</p>{{end}}
 
 <section class="card expiry-card" aria-labelledby="expiring-heading">

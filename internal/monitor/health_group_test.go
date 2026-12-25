@@ -464,7 +464,7 @@ func TestFailedApplyBatchDoesNotSendRecoveredNotice(t *testing.T) {
 	if !poll() {
 		t.Fatal("recovery poll failed")
 	}
-	if got := queuedNotices(t, db, "collector recovered"); got != 1 {
+	if got := queuedNotices(t, db, "collector recovered · lab"); got != 1 {
 		t.Fatalf("recovery queued %d recovered notices, want 1", got)
 	}
 	if got := queuedNotices(t, db, "collector unhealthy"); got != 1 {

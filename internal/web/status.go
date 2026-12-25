@@ -32,7 +32,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	csrf := auth.csrf
-	status, err := s.store.Status(r.Context())
+	status, err := s.monitoredStatus(r.Context())
 	if err != nil {
 		http.Error(w, "load status", 500)
 		return
@@ -48,6 +48,11 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	data := pageData{CSRF: csrf, Status: status}
+	if s.engine != nil {
+		if unstored, failing := s.engine.UnstoredResults(); failing {
+			data.UnstoredResults = &unstored
+		}
+	}
 	data.Expiring, data.ExpiryHorizonDays, data.ExpiryFiltered = s.expiringSoon(r.Context(), time.Now().UTC())
 	if deliveries, err := s.store.DestinationDeliveries(r.Context()); err == nil {
 		data.DestinationDeliveries = deliveries

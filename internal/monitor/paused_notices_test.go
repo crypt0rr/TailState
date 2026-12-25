@@ -222,3 +222,56 @@ func TestUnsupportedNoticeWaitsForAnEnabledDestination(t *testing.T) {
 		t.Fatalf("recovery queued %q, want one recovered notice", queued)
 	}
 }
+
+// TestBatchHealthNoticesCommitWithTheirState is the guarantee behind the
+// previous test for a notice that cannot be queued, for example because the
+// database reached its limit: a collector confirmed unsupported, and its later
+// recovery, count as reported only together with their queued notice. Nothing
+// is lost, and no "recovered" notice follows an "unhealthy" one that was never
+// queued.
+func TestBatchHealthNoticesCommitWithTheirState(t *testing.T) {
+	ctx := context.Background()
+	st, settings, db := monitorTestStoreWithDB(t)
+	status := &atomic.Int32{}
+	api := monitorTestAPI(t, status)
+	defer api.Close()
+	client := tailscale.New(api.URL+"/api/v2", api.URL+"/oauth/token", "test", tailscale.Credentials{Tailnet: "-", ClientID: "client", ClientSecret: "secret"})
+	engine := New(st, api.URL+"/api/v2", api.URL+"/oauth/token", "test")
+	poll := func(code int, stored bool) {
+		t.Helper()
+		status.Store(int32(code))
+		if ok := engine.poll(ctx, client, settings, []string{"users"}, true); ok != stored {
+			t.Fatalf("poll answered with HTTP %d reported success=%t, want %t", code, ok, stored)
+		}
+	}
+	refuse := func(refused bool) {
+		t.Helper()
+		statement := "DROP TRIGGER refuse_outbox"
+		if refused {
+			statement = "CREATE TRIGGER refuse_outbox BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'refused'); END"
+		}
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll(http.StatusOK, true)
+	poll(http.StatusForbidden, true)
+
+	refuse(true)
+	poll(http.StatusForbidden, false)
+	refuse(false)
+	poll(http.StatusForbidden, true)
+	poll(http.StatusForbidden, true)
+	if queued := renderedOutbox(t, db); len(queued) != 1 || !strings.Contains(queued[0], "`users`: unsupported (") {
+		t.Fatalf("unsupported collector queued %q, want one notice", queued)
+	}
+
+	refuse(true)
+	poll(http.StatusOK, false)
+	refuse(false)
+	poll(http.StatusOK, true)
+	poll(http.StatusOK, true)
+	if queued := renderedOutbox(t, db); len(queued) != 2 || !strings.Contains(queued[1], "collector recovered") {
+		t.Fatalf("recovery queued %q, want one recovered notice", queued)
+	}
+}

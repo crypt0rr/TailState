@@ -100,6 +100,9 @@ type pageData struct {
 	// Page names the template being rendered. The shared layout uses it to
 	// choose the navigation and mark the active link.
 	Page string
+	// UnstoredResults is set on the status page while poll results cannot be
+	// stored.
+	UnstoredResults *monitor.UnstoredResults
 	// Now is the render time used for relative timestamps.
 	Now                             time.Time
 	Configured                      bool

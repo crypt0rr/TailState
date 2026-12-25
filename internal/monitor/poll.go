@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/crypt0rr/tailstate/internal/model"
@@ -78,7 +79,6 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 	}
 	measurements := make([]measurement, 0, len(collectors))
 	var failures []store.CollectorFailure
-	var recovered []string
 	for _, collector := range collectors {
 		if ctx.Err() != nil {
 			// Shutdown has begun. Asking the remaining collectors would only
@@ -87,7 +87,7 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 			break
 		}
 		if !force {
-			due, dueErr := e.store.CollectorDueWithError(ctx, settings.Generation, collector)
+			due, dueErr := e.collectorDue(ctx, settings.Generation, collector)
 			if dueErr != nil {
 				e.dueErrors.Add(1)
 				slog.Error("check collector schedule", "collector", collector, "error", dueErr)
@@ -95,10 +95,6 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 			if !due {
 				continue
 			}
-		}
-		wasUnhealthy, unhealthyErr := e.store.CollectorWasUnhealthyWithError(ctx, settings.Generation, collector)
-		if unhealthyErr != nil {
-			slog.Error("read collector health", "collector", collector, "error", unhealthyErr)
 		}
 		pollCtx := ctx
 		cancel := func() {}
@@ -148,8 +144,6 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 			safeError := tailscale.SafeError(err)
 			failures = append(failures, store.CollectorFailure{Collector: collector, Reason: tailscale.FailureCategory(err), Message: safeError})
 			slog.Warn("collector failed", "collector", collector, "error", safeError)
-		} else if wasUnhealthy {
-			recovered = append(recovered, collector)
 		}
 		// A partial result with resources is applied by ApplyBatch below, so it
 		// reconciles the trigger. The aggregate success stays false for it, and
@@ -164,8 +158,9 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 	// the threshold queued, before the batch is applied: the notified flag and
 	// its notice commit together, and a shutdown during the batch cannot drop it.
 	messages := e.notificationContext(settings)
+	var failuresErr error
 	if len(failures) > 0 {
-		e.recordCollectorFailures(ctx, settings.Generation, failures, messages)
+		failuresErr = e.recordCollectorFailures(ctx, settings.Generation, failures, messages)
 	}
 	if outcome.interrupted {
 		// Collectors that answered before the shutdown are not applied. Their
@@ -179,28 +174,37 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 		outcome.success = success
 		return outcome
 	}
-	batch, err := e.store.ApplyBatchWithOptions(ctx, settings.Generation, results, messages.Digest, e.batchOptions(ctx, client, settings, polled), triggerIDs...)
-	// A recovery is announced only once its results are stored. A batch that was
-	// not stored, because the settings generation changed, announces nothing.
-	if err == nil && batch.Generation != 0 && len(recovered) > 0 {
-		e.queueHealthNotice(ctx, "recovered", messages.CollectorsRecovered(recovered, time.Now()))
-	}
-	// Unhealthy transitions decided while applying the batch (a baselined
-	// collector confirmed unsupported, an engaged mass-removal guard) are queued
-	// after the batch that committed them, as their own grouped message.
-	if len(batch.Unhealthy) > 0 {
-		e.queueHealthNotice(ctx, "unhealthy", messages.CollectorsUnhealthy(batch.Unhealthy, time.Now()))
+	options := e.batchOptions(ctx, client, settings, polled)
+	options.Messages = messages
+	batch, err := e.store.ApplyBatchWithOptions(ctx, settings.Generation, results, messages.Digest, options, triggerIDs...)
+	answered := slices.ContainsFunc(results, func(result model.Collected) bool { return result.Error == nil })
+	if err == nil && batch.Generation != 0 && failuresErr != nil && !answered {
+		// No collector answered, so the batch had nothing to write and says
+		// nothing about the database. The failures are all this poll found, and
+		// the database refused them.
+		err = failuresErr
 	}
 	if err != nil {
-		slog.Error("apply collected inventory", "error", err)
-		if retryErr := e.store.SetNextPollErr(ctx, settings.Generation, polled, time.Now().Add(collectorRetryInterval)); retryErr != nil {
-			slog.Error("schedule collector retry after apply failure", "error", retryErr)
-		}
 		for _, collector := range polled {
 			outcome.collectors[collector] = false
 		}
 		outcome.success = false
+		if ctx.Err() != nil {
+			// The shutdown stopped the write. The rolled-back results are
+			// polled again at the next start, as for an interrupted request.
+			slog.Info("poll interrupted by shutdown before its results were stored", "collectors", len(polled))
+			outcome.interrupted = true
+			return outcome
+		}
+		slog.Error("apply collected inventory", "error", err)
+		e.recordUnstoredResults(ctx, settings.Generation, results, err, messages)
+		if retryErr := e.setNextPoll(ctx, settings.Generation, polled, time.Now().Add(collectorRetryInterval)); retryErr != nil {
+			slog.Error("schedule collector retry after apply failure", "error", retryErr)
+		}
 		return outcome
+	}
+	if batch.Generation != 0 {
+		e.unstored.stored(polled)
 	}
 	if len(triggerIDs) > 0 && batch.Generation == 0 {
 		// Settings changed while the poll was running. Keep the durable
@@ -239,10 +243,10 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 			inventoryCollectors = append(inventoryCollectors, result.Collector)
 		}
 	}
-	if err := e.store.SetNextPollErr(ctx, settings.Generation, deviceCollectors, time.Now().Add(settings.DeviceInterval)); err != nil {
+	if err := e.setNextPoll(ctx, settings.Generation, deviceCollectors, time.Now().Add(settings.DeviceInterval)); err != nil {
 		slog.Error("schedule device collector", "error", err)
 	}
-	if err := e.store.SetNextPollErr(ctx, settings.Generation, inventoryCollectors, time.Now().Add(settings.InventoryInterval)); err != nil {
+	if err := e.setNextPoll(ctx, settings.Generation, inventoryCollectors, time.Now().Add(settings.InventoryInterval)); err != nil {
 		slog.Error("schedule inventory collectors", "error", err)
 	}
 	e.scheduleCollectorRetries(ctx, settings, retryCollectors)
@@ -257,21 +261,14 @@ const healthBookkeepingTimeout = 5 * time.Second
 
 // recordCollectorFailures stores a poll's failed collectors and queues the
 // notices of those that cross the failure threshold, in one transaction. A
-// failed write is logged and the poll continues, as for its other writes.
-func (e *Engine) recordCollectorFailures(ctx context.Context, generation int64, failures []store.CollectorFailure, messages notify.Context) {
+// failed write is logged and returned, and the poll continues, as for its other
+// writes.
+func (e *Engine) recordCollectorFailures(ctx context.Context, generation int64, failures []store.CollectorFailure, messages notify.Context) error {
 	bookkeepingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), healthBookkeepingTimeout)
 	defer cancel()
-	if err := e.store.RecordCollectorHealth(bookkeepingCtx, generation, failures, messages); err != nil {
+	err := e.store.RecordCollectorHealth(bookkeepingCtx, generation, failures, messages)
+	if err != nil {
 		slog.Error("record collector failures", "collectors", len(failures), "error", err)
 	}
-}
-
-// queueHealthNotice queues a health notice after the batch that decided it has
-// been committed, on a context detached from the poll like recordCollectorFailures.
-func (e *Engine) queueHealthNotice(ctx context.Context, kind string, message notify.Message) {
-	bookkeepingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), healthBookkeepingTimeout)
-	defer cancel()
-	if err := e.store.EnqueueMessage(bookkeepingCtx, message); err != nil {
-		slog.Error("enqueue collector health notification", "notice", kind, "error", err)
-	}
+	return err
 }

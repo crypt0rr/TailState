@@ -103,6 +103,11 @@ supported collectors that fail, return partial data, or are still awaiting a
 new baseline keep the overall state visibly `degraded`; confirmed
 plan-unsupported collectors remain informational.
 
+Readiness is also `degraded`, still with `200`, while poll results
+[cannot be stored](#when-poll-results-cannot-be-stored). `baseline_reason` then
+contains `poll results cannot be stored`, and the affected collectors show
+`retrying`.
+
 Only the documented routes exist (including the bearer-token [read-only API](security.md#read-only-api) under `/api/v1/`): `/` redirects to the right page, unknown paths return `404`, `/static/` serves the embedded stylesheet without directory listings, and the browser's automatic `/favicon.ico` probe gets an empty, cacheable `204` without touching the database.
 
 ## Command line
@@ -384,7 +389,54 @@ the pressure, because free pages do not count as used.
 These notices do **not** cover a full volume. They compare the database with
 its configured limit only, so on a volume that runs out of space first the
 pressure stays low and no notice is sent. Monitor the free space of the volume
-that holds `/data` separately.
+that holds `/data` separately. A full volume does show in the ways described
+next.
+
+#### When poll results cannot be stored
+
+At the database limit, on a full volume, or after another write error, TailState
+still polls Tailscale but cannot store what it finds. The poll is rolled back as
+a whole, so nothing is recorded in part, and no change in it is recorded or
+notified. The snapshots stay as they were, so the next poll that is stored still
+reports those changes, unless they were undone in the meantime.
+
+While this lasts:
+
+- The Status page shows since when, when the last attempt was, and whether the
+  cause is a lack of space (the database limit or a full volume) or another
+  write error. It never shows the database error itself; that is in the log as
+  `apply collected inventory`.
+- `/readyz` reports `degraded` and stays at `200`, the read-only API reports
+  `"degraded": true`, and the Settings diagnostics warn about it.
+- `tailstate_poll_apply_failures_total` rises with every poll that is not
+  stored. `tailstate_baseline_degraded` is `1`, and
+  `tailstate_collector_failures` counts the failures per collector. The
+  `TailStatePollResultsNotStored` rule in
+  [Prometheus alerts](metrics.md#alerting) uses the counter.
+- TailState tries again every 30 seconds. If the time of the next poll cannot be
+  stored either, it is kept in memory, so a full volume does not cause a poll
+  every second. A new webhook event and **Reconcile now** still poll at once,
+  but when every write fails a webhook event cannot be queued either, so its
+  delivery is answered with an error.
+- If Tailscale does not answer either, the failed poll cannot be stored and
+  counts in the same way.
+- If the database still accepts small writes, the failure is also stored for
+  each collector that answered. From the third one in a row a
+  [health notice](notifications.md#collector-health-alerts) is sent, provided
+  that it can be stored too.
+
+The state and the counter are kept in memory, because the database may not
+accept them. After a restart the counter starts at zero, and the state shows
+again with the first poll that cannot be stored. A shutdown during a poll does
+not count as a failure. The state clears by itself with the next poll that is
+stored for the same collectors.
+
+Signing in also writes to the database. When every write fails, only a browser
+that is already signed in can open the Status page, so rely on `/readyz` or
+`/metrics` for monitoring.
+
+To recover, free space on the volume or raise `TAILSTATE_DATABASE_LIMIT_BYTES`
+and restart TailState. Freeing space needs no restart.
 
 ### Retention cleanup
 

@@ -670,7 +670,7 @@ func TestMonitorHealthNotificationWriteErrors(t *testing.T) {
 	})
 
 	t.Run("recovery notification enqueue", func(t *testing.T) {
-		_, settings, client, engine, db := clientFor(t)
+		st, settings, client, engine, db := clientFor(t)
 		for i := 0; i < 3; i++ {
 			if engine.poll(ctx, client, settings, []string{"devices"}, true) {
 				t.Fatal("failed collector poll unexpectedly succeeded")
@@ -680,8 +680,13 @@ func TestMonitorHealthNotificationWriteErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		status.Store(http.StatusOK)
-		if !engine.poll(ctx, client, settings, []string{"devices"}, true) {
-			t.Fatal("recovery poll failed")
+		// The recovery commits together with its notice, so it waits for a poll
+		// that can queue the notice.
+		if engine.poll(ctx, client, settings, []string{"devices"}, true) {
+			t.Fatal("poll reported a recovery that it could not notify")
+		}
+		if unhealthy, err := st.CollectorWasUnhealthyWithError(ctx, settings.Generation, "devices"); err != nil || !unhealthy {
+			t.Fatalf("recovery without its notice was stored: unhealthy=%v err=%v", unhealthy, err)
 		}
 	})
 }

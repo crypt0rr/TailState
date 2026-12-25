@@ -31,12 +31,25 @@ func (e *Engine) processDurableTriggers(ctx context.Context, client *tailscale.C
 	// of their collectors, so overlapping webhook scopes poll each collector at
 	// most once. Outcomes stay per collector: each claim is completed or
 	// retried only on the collectors it requested.
+	claims := make([]store.WebhookTrigger, 0, len(triggers))
 	scopes := make([][]string, 0, len(triggers))
 	for _, trigger := range triggers {
+		if e.unstored.missing(unionScopes(trigger.Collectors)) {
+			// The last results of a collector it requested were refused, and
+			// that collector is polled every collectorRetryInterval until they
+			// are stored. Polling it in between would only add requests, so the
+			// trigger waits for a later turn.
+			e.finishClaimedTriggers(ctx, []store.WebhookTrigger{trigger}, false, trigger.Attempts)
+			continue
+		}
+		claims = append(claims, trigger)
 		scopes = append(scopes, trigger.Collectors)
 	}
-	outcome := e.pollWithOutcomes(ctx, client, settings, unionScopes(scopes...), true, webhookTriggerIDs(triggers)...)
-	for _, claim := range triggers {
+	if len(claims) == 0 {
+		return true
+	}
+	outcome := e.pollWithOutcomes(ctx, client, settings, unionScopes(scopes...), true, webhookTriggerIDs(claims)...)
+	for _, claim := range claims {
 		e.finishClaimedTriggers(ctx, []store.WebhookTrigger{claim}, outcome.succeeds(claim.Collectors), claim.Attempts)
 	}
 	return true

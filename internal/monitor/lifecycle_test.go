@@ -190,6 +190,24 @@ func TestPollTimerDelayHonorsEarlierCollectorDeadline(t *testing.T) {
 	}
 }
 
+// TestPollTimerDelayKeepsAFloorForPastDeadlines covers the case where a deadline
+// stays in the past while its collector keeps failing: the scheduler must pause
+// between its attempts, and never arm a timer that fires at once.
+func TestPollTimerDelayKeepsAFloorForPastDeadlines(t *testing.T) {
+	ctx := context.Background()
+	st, settings := monitorTestStore(t)
+	engine := New(st, "", "", "test", &scriptedSender{})
+	if err := st.SetNextPollErr(ctx, settings.Generation, []string{"users"}, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if delay := engine.pollTimerDelay(ctx, settings.Generation, []string{"users"}, time.Hour, true); delay != time.Second {
+		t.Fatalf("timer delay for a past deadline=%s, want 1s", delay)
+	}
+	if delay, found := engine.collectorsDueIn(ctx, settings.Generation, []string{"users"}); !found || delay != time.Second {
+		t.Fatalf("advance for a past deadline=%s found=%v, want 1s", delay, found)
+	}
+}
+
 func TestPollTimerDelayHandlesMissingCollectors(t *testing.T) {
 	ctx := context.Background()
 	st, settings := monitorTestStore(t)

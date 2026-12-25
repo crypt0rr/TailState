@@ -407,7 +407,7 @@ func (s *Server) settingsData(ctx context.Context, csrf string, configured bool,
 
 func (s *Server) diagnosticReport(ctx context.Context, request *http.Request) diagnostics.Report {
 	runtime := diagnostics.Runtime{}
-	if status, err := s.store.Status(ctx); err == nil {
+	if status, err := s.monitoredStatus(ctx); err == nil {
 		runtime.Configured = status.Configured
 		runtime.BaselineReady = status.BaselineReady
 		runtime.BaselineDegraded = status.BaselineDegraded

@@ -26,7 +26,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	// Collect everything that can fail before writing a single byte, and
 	// render into a buffer: a scrape either receives a complete exposition
 	// or a clean 500, never a 200 with a truncated or corrupted body.
-	status, err := s.store.Status(r.Context())
+	status, err := s.monitoredStatus(r.Context())
 	if err != nil {
 		slog.Error("load status for metrics", "error", err)
 		http.Error(w, "metrics unavailable", http.StatusInternalServerError)
@@ -73,12 +73,13 @@ func (s *Server) writeMetrics(b *bytes.Buffer, status store.Status, storage stor
 	// One reading time for every queue age, so the ages in a scrape agree.
 	now := time.Now()
 	metricValue(b, "tailstate_ready", "gauge", "Whether setup and baseline are complete.", boolMetric(status.Configured && status.BaselineReady))
-	metricValue(b, "tailstate_baseline_degraded", "gauge", "Whether the baseline is ready but one or more collectors are degraded.", boolMetric(status.BaselineDegraded))
-	dueErrors := uint64(0)
+	metricValue(b, "tailstate_baseline_degraded", "gauge", "Whether the baseline is ready but one or more collectors are degraded or poll results are not stored.", boolMetric(status.BaselineDegraded))
+	dueErrors, applyFailures := uint64(0), uint64(0)
 	if s.engine != nil {
-		dueErrors = s.engine.CollectorDueErrors()
+		dueErrors, applyFailures = s.engine.CollectorDueErrors(), s.engine.PollApplyFailures()
 	}
 	metricValue(b, "tailstate_collector_due_errors_total", "counter", "Scheduler database errors while selecting due collectors.", dueErrors)
+	metricValue(b, "tailstate_poll_apply_failures_total", "counter", "Polls whose results could not be stored in the database.", applyFailures)
 	metricFamily(b, "tailstate_credential_challenge_total", "counter", "Credential form challenge outcomes by action.")
 	for _, action := range credentialActions {
 		for _, outcome := range credentialChallengeOutcomes {

@@ -264,6 +264,16 @@ func destinationEnabledTx(ctx context.Context, tx *sql.Tx) (bool, error) {
 	return enabled == 1, err
 }
 
+// enqueueMessageTx queues a system notice in tx, for a notice that must commit
+// together with the state it reports.
+func enqueueMessageTx(ctx context.Context, tx *sql.Tx, message notify.Message, now time.Time) error {
+	payloadFormat, payload, err := notify.EncodePayload(message)
+	if err != nil {
+		return err
+	}
+	return enqueueOutboxTx(ctx, tx, payloadFormat, payload, formatTimestamp(now), 0)
+}
+
 func enqueueOutboxTx(ctx context.Context, tx *sql.Tx, payloadFormat, payload, now string, batchID int64) error {
 	rows, err := tx.QueryContext(ctx, "SELECT id FROM notification_destinations WHERE enabled=1 AND deleted_at IS NULL ORDER BY id")
 	if err != nil {

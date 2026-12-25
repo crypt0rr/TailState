@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/net/html"
 
+	"github.com/crypt0rr/tailstate/internal/monitor"
 	"github.com/crypt0rr/tailstate/internal/store"
 )
 
@@ -207,7 +208,7 @@ func accessibilityFixtures() map[string]pageData {
 				{Name: "devices", Supported: true, Baseline: true, PollDurationMS: 12, LastSuccess: &earlier, NextPoll: &now},
 				{Name: "dns", Supported: true, FailureCount: 4, LastError: "request failed"},
 			},
-		}, ExpiryHorizonDays: 14, Expiring: []expiringResource{
+		}, UnstoredResults: &monitor.UnstoredResults{Since: earlier, Last: now, Reason: "the database did not accept the write"}, ExpiryHorizonDays: 14, Expiring: []expiringResource{
 			{Kind: "Device node key", Name: "server", Tags: "tag:server", Expires: now.Add(48 * time.Hour), DaysLeft: 2},
 			{Kind: "Auth key", Name: "ci enrolment", Expires: now.Add(96 * time.Hour), DaysLeft: 4},
 		}},

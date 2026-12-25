@@ -106,8 +106,9 @@ groups:
           summary: "TailState readiness is degraded"
           description: >-
             A supported collector is failing, returning partial data, or
-            awaiting a new baseline. Changes it covers may be detected late.
-            The status page and /readyz show the per-collector reason.
+            awaiting a new baseline, or poll results cannot be stored. Changes
+            may be detected late. The status page and /readyz show the
+            per-collector reason.
           runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/operations.md#health-and-readiness
 
       - alert: TailStateCollectorFailing
@@ -123,7 +124,8 @@ groups:
             The collector keeps its last snapshots and retries with backoff,
             but changes in its area are not detected until it recovers. Common
             causes are a revoked OAuth credential, rate limiting, or an
-            upstream outage.
+            upstream outage. If TailStatePollResultsNotStored fires as well,
+            check the database first.
           runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/monitoring.md#change-detection
 
       - alert: TailStateCollectorPollOverdue
@@ -148,6 +150,19 @@ groups:
             Selecting due collectors failed with a database error in the last
             15 minutes. Check disk space, storage pressure, and the logs.
           runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/operations.md#storage-retention-and-compaction
+
+      - alert: TailStatePollResultsNotStored
+        expr: increase(tailstate_poll_apply_failures_total[15m]) >= 3
+        labels:
+          severity: critical
+        annotations:
+          summary: "TailState cannot store its poll results"
+          description: >-
+            TailState polls Tailscale but the database repeatedly did not accept
+            the results in the last 15 minutes, so changes are neither recorded
+            nor notified. Check the free space on the volume, the database
+            limit, and the "apply collected inventory" log lines.
+          runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/operations.md#when-poll-results-cannot-be-stored
 
       - alert: TailStateWebhookTriggersDead
         expr: tailstate_webhook_triggers_dead > 0

@@ -24,6 +24,7 @@ type Engine struct {
 	deliveryStats              deliveryStats
 	cleanupStats               cleanupTelemetry
 	attributionStats           attributionStats
+	unstored                   unstoredState
 	instanceLabel, publicURL   string
 }
 

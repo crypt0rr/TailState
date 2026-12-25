@@ -18,6 +18,7 @@ func TestEveryNotificationIncludesTailnetAndObservedTime(t *testing.T) {
 		"recovered":  messages.CollectorsRecovered([]string{"devices"}, testObservedAt),
 		"update":     messages.Update("1.2.2", "1.2.3", testObservedAt),
 		"checkpoint": messages.LedgerCheckpoint(7, strings.Repeat("ab", 32), "ed25519:0011223344556677", "c2lnbmF0dXJl", testObservedAt),
+		"storage":    messages.StoragePressure(StoragePressureHigh, 1, 2, testObservedAt),
 		"test":       messages.Test(testObservedAt),
 	}
 	for name, message := range cases {

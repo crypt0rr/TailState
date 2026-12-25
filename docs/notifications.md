@@ -1,7 +1,7 @@
 # Notifications
 
 TailState delivers every change digest, collector health alert, expiry
-warning, and release notice through [Shoutrrr](https://shoutrrr.nickfedor.com/latest/)
+warning, storage pressure notice, and release notice through [Shoutrrr](https://shoutrrr.nickfedor.com/latest/)
 destinations configured on the authenticated Settings page. Notifications are
 an alerting channel, not the record: every change is also kept in
 [History](evidence.md), and delivery problems are visible in
@@ -76,7 +76,7 @@ must not be used to solve certificate verification failures.
 
 ## Message content and rendering
 
-- Every notification names the tailnet (prefixed by `TAILSTATE_INSTANCE_LABEL` when set) in its title and states when it was observed, in a compact UTC form such as `6 Oct 2026 09:14 UTC` (History and the API keep full RFC 3339 times): digests on their closing context line, other notifications on an `Observed at` line. With `TAILSTATE_PUBLIC_URL` set, digests link to their History batch (`/history?batch=<id>`) and health alerts and expiry warnings to `/status`. The Settings test message names the instance, tailnet, TailState version, and time.
+- Every notification names the tailnet (prefixed by `TAILSTATE_INSTANCE_LABEL` when set) in its title and states when it was observed, in a compact UTC form such as `6 Oct 2026 09:14 UTC` (History and the API keep full RFC 3339 times): digests on their closing context line, other notifications on an `Observed at` line. With `TAILSTATE_PUBLIC_URL` set, digests link to their History batch (`/history?batch=<id>`) and health alerts and expiry warnings to `/status`; storage pressure notices link to `/settings`. The Settings test message names the instance, tailnet, TailState version, and time.
 - Multiple changes in one poll become one digest, fanned out into one durable outbox item per enabled destination (subject to its [routing rules](#severity-and-routing)). The outbox stores a format-neutral message that is rendered when it is sent, in the format the receiving service displays: Slack mrkdwn for `slack`, `googlechat`, and `hangouts` (single-asterisk bold, no `###` headings, `<url|label>` links, and `&`, `<`, `>` escaped so a resource name cannot mention a channel), the Teams subset of Markdown for `teams` (see [Microsoft Teams](#microsoft-teams)), Telegram HTML for `telegram` (see [Telegram](#telegram)), plain text for `smtp`, `pushover`, `matrix`, `ntfy`, `gotify`, `signal`, `bark`, `join`, `lark`, `wecom`, `pushbullet`, `ifttt`, `opsgenie`, `pagerduty`, `mqtt`, `mqtts`, `twilio`, `xmpp`, `xmpps`, and `signalgrid`, and Markdown for every other service (`mattermost`, `discord`, `rocketchat`, `zulip`, `homeassistant`, `notifiarr`, `generic`, and `logger`). Each destination can override the automatic choice under **Edit destination** in Settings (Markdown, Slack mrkdwn, plain text, Microsoft Teams, or Telegram HTML); the Settings test message uses the same format. Home Assistant shows its default persistent notification as Markdown; for a `homeassistant` URL that calls a notify action instead (such as `service=notify.mobile_app_phone`), choose plain text. Each digest is fitted to the receiving service's message limit (for example 4,096 bytes for Telegram, Lark, and ntfy, 2,048 for WeCom, 1,500 for Twilio, 1,024 for Pushover, and 10,000 for Zulip) by dropping whole lines from the end and adding an explicit "lines omitted, see History" note. A `title` set in the URL counts toward the limit for the services that count it with the body (Discord, Mattermost, Telegram, Twilio, and Zulip). A digest near the Twilio limit is sent, and billed, as about 20 SMS segments, so consider a [routing rule](#severity-and-routing) for that destination. A message that is still too large, because Shoutrrr refuses to send it or the provider answers with HTTP 413, is dead-lettered immediately as "message too large for this destination" instead of being retried for 24 hours, so it does not hold back later alerts. A Zulip topic over the server's limit is reported the same way. A provider that answers with HTTP 400 instead is also dead-lettered immediately, with that status as the reason (see [Delivery semantics](#delivery-semantics)).
 
 ## Example digest
@@ -454,9 +454,10 @@ still silences devices that routinely join with a muted tag (see
 
 Services that support it deliver a notification with a priority, tags, or
 colour taken from its severity: the highest severity in a digest, or a fixed
-level for other notifications (high for collector failures and TailState
-configuration changes, medium for expiry warnings, low for recoveries,
-release notices, and the Settings test).
+level for other notifications (high for collector failures, TailState
+configuration changes, and storage pressure above 95%, medium for expiry
+warnings and storage pressure above 80%, low for recoveries, release notices,
+and the Settings test).
 
 | Service | High | Medium | Low |
 | --- | --- | --- | --- |
@@ -484,8 +485,9 @@ changes, and a destination whose rules match nothing in a batch receives no
 digest. For example, a paging channel with "high only" receives nothing for a
 batch of client upgrades, while a default destination still receives it.
 Destinations created before routing existed, and new destinations, receive all
-changes. Collector health, expiry warnings, and release notifications are not
-inventory changes and always reach every enabled destination.
+changes. Collector health, expiry warnings, storage pressure notices, and
+release notifications are not inventory changes and always reach every enabled
+destination.
 
 ## Noise controls
 
@@ -552,6 +554,7 @@ Predictable noise is reduced in the digest without losing the audit trail:
 - If every destination is disabled, or the last destination is removed, monitoring continues and notifications are reported as paused. History keeps the changes recorded during a pause, but their digests are not sent afterwards. Notices about a condition that lasts wait for an enabled destination instead of being lost:
   - An expiry warning that comes due during the pause is queued within 15 minutes after a destination is enabled.
   - A collector that is still failing is reported by its next failed poll, and one that is still unsupported by its next recheck (every six hours).
+  - A storage pressure notice is queued by the next check, at least hourly.
   - A condition that ends during the pause sends nothing, so no "recovered" message follows an "unhealthy" one that was never queued.
 
   A notice that was already queued when its destination was disabled stays a dead letter; enable the destination and use **Retry dead letters** to send it. Recoveries, the possible-mass-removal notice, and release notifications describe a moment rather than a lasting condition, so they are not sent after a pause; the Status page and History show the current state.
@@ -562,6 +565,10 @@ Predictable noise is reduced in the digest without losing the audit trail:
 - A collector with an established baseline that answers `403` or `404` on two consecutive polls (see [Change detection](monitoring.md#change-detection)) stops detecting changes, so it is reported once in a grouped "unhealthy" message with reason `unsupported` and the HTTP status, for example "`policy`: unsupported (insufficient OAuth scope or plan: HTTP 403 on two consecutive polls; ...)", and once more as "recovered" when it answers again. Further `403`/`404` answers during the six-hourly rechecks send nothing. A collector that never had a baseline (an endpoint the plan or OAuth scopes never allowed) is still marked unsupported silently.
 - When a complete response suddenly omits most of a collector's resources (at least 3, and more than remain), the mass-removal guard holds the removals back for two polls; the first guarded poll reports it once with reason `possible mass removal`, for example "`keys`: possible mass removal (5 of 8 resources missing from a complete response; removals are reported only if they stay missing)". If the resources stay missing, they are reported as removed a few polls later, attributed to the audit-log entries made before the guard engaged.
 - A message that includes such a transition opens with "N collectors need attention" instead of "failed three consecutive polls". An unsupported or mass-removal notice that a poll decides while applying its results is queued as its own message, apart from that poll's failures.
+
+## Storage pressure notices
+
+- One notice is queued when the database uses more than 80% of `TAILSTATE_DATABASE_LIMIT_BYTES` and one when it uses more than 95%, naming the used size, the limit, and what to do. A full volume is not covered. See [Storage pressure notices](operations.md#storage-pressure-notices) for when they repeat and for the remedies.
 
 ## Release notifications
 

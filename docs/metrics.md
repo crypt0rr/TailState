@@ -91,7 +91,7 @@ validated in CI with `promtool check rules`:
 | `TailStateWebhookTriggersDead` | Webhook triggers exhausted their retry window |
 | `TailStateWebhookTriggersLagging` | The oldest pending webhook trigger has waited over an hour for reconciliation |
 | `TailStateAttributionLookupsFailing` | Audit log lookups keep failing, so changes show "actor unknown" in History and digests say "Attribution unavailable" |
-| `TailStateStoragePressureHigh`, `TailStateStoragePressureCritical` | Used database bytes exceed 80% or 95% of the budget |
+| `TailStateStoragePressureHigh`, `TailStateStoragePressureCritical` | Used database bytes exceed 80% or 95% of the budget (TailState also sends a [notice](operations.md#storage-pressure-notices) at the same thresholds) |
 | `TailStateStorageLimitNotEnforced` | `tailstate_storage_limit_enforced == 0`: the database needs compaction |
 | `TailStateRetentionCleanupFailing` | Retention cleanup keeps failing |
 | `TailStateRetentionCleanupStale` | No retention pass has finished without error for two hours |

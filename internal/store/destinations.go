@@ -96,6 +96,51 @@ func (s *Store) ListDestinations(ctx context.Context, includeDeleted ...bool) ([
 	return out, nil
 }
 
+// destinationURLUnreadable is the fixed reason for a stored service URL that
+// was sealed under another master key.
+const destinationURLUnreadable = "destination URL cannot be decrypted with the current master key; enter it again"
+
+// DestinationProblem names an enabled destination whose stored service URL
+// cannot deliver. Reason is a fixed text, so a problem can be logged and
+// reported: it never holds the URL or a parser's error.
+type DestinationProblem struct {
+	ID     int64
+	Name   string
+	Reason string
+}
+
+// CheckDestinations checks the stored service URL of every enabled
+// destination. A URL is otherwise validated only when it is saved, so an
+// upgrade to a Shoutrrr release that rejects it would go unnoticed until a
+// delivery fails. The check only parses the URLs and sends nothing.
+func (s *Store) CheckDestinations(ctx context.Context) ([]DestinationProblem, error) {
+	destinations, err := s.ListDestinations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var problems []DestinationProblem
+	for _, destination := range destinations {
+		if !destination.Enabled {
+			continue
+		}
+		problem := DestinationProblem{ID: destination.ID, Name: destination.Name}
+		if destination.ServiceURLUnreadable {
+			problem.Reason = destinationURLUnreadable
+		} else if notify.Validate(destination.ServiceURL) != nil {
+			problem.Reason = notify.DestinationURLRejected
+		} else {
+			continue
+		}
+		// A name is free text. One that holds a URL is not repeated, because
+		// that URL can carry credentials.
+		if strings.Contains(problem.Name, "://") {
+			problem.Name = fmt.Sprintf("destination %d", destination.ID)
+		}
+		problems = append(problems, problem)
+	}
+	return problems, nil
+}
+
 // SaveDestination creates or updates a destination. The URL is validated
 // before it is encrypted and stored.
 func (s *Store) SaveDestination(ctx context.Context, destination NotificationDestination) (int64, error) {

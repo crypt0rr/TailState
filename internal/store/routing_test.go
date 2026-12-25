@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -360,5 +361,136 @@ func TestTagMuteNeverHidesTagging(t *testing.T) {
 	}
 	if payloads := pendingPayloads(t, st, removed.ID); len(payloads) != 0 {
 		t.Fatalf("removed muted device was notified: %q", payloads)
+	}
+}
+
+func taggedDevice(id string, tags ...any) model.Resource {
+	return model.Resource{ID: id, Type: "device", Name: id, Data: map[string]any{"name": id, "tags": tags}}
+}
+
+func deviceDetails(id, tier string, shares ...string) model.Resource {
+	invites := make([]any, 0, len(shares))
+	for _, share := range shares {
+		invites = append(invites, map[string]any{"id": share, "email": share + "@example.com"})
+	}
+	return model.Resource{ID: id, Type: "device_details", Name: id, Data: map[string]any{
+		"postureAttributes": map[string]any{"attributes": map[string]any{"custom:tier": tier}},
+		"deviceInvites":     invites,
+	}}
+}
+
+// mutedByResource returns the muted flag of each event of a batch, by
+// collector and resource ID.
+func mutedByResource(t *testing.T, st *Store, batchID int64) map[string]bool {
+	t.Helper()
+	page, err := st.ListHistory(context.Background(), HistoryFilter{BatchID: batchID})
+	if err != nil || len(page.Batches) != 1 {
+		t.Fatalf("history of batch %d=%+v err=%v", batchID, page.Batches, err)
+	}
+	muted := map[string]bool{}
+	for _, event := range page.Batches[0].Events {
+		muted[event.Collector+"/"+event.ResourceID] = event.Muted
+	}
+	return muted
+}
+
+// TestTagMuteCoversPostureButNeverShares guards a tag rule on device_details
+// changes, whose own snapshots hold no tags: a posture change on a device
+// carrying the muted tag stays silent, while a share of that device, and any
+// change of a device that is being re-tagged or whose tags are unknown, is
+// still notified. No audit log lookup is configured, so the rule cannot
+// depend on attribution.
+func TestTagMuteCoversPostureButNeverShares(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	generation, err := st.SaveSettings(ctx, settings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddMuteRule(ctx, MuteTag, "tag:ci"); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(results ...model.Collected) ChangeBatchResult {
+		t.Helper()
+		batch, err := st.ApplyBatchWithBatch(ctx, generation, results, notify.Context{}.Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return batch
+	}
+	devices := func(resources ...model.Resource) model.Collected {
+		return model.Collected{Collector: "devices", Resources: resources}
+	}
+	details := func(resources ...model.Resource) model.Collected {
+		return model.Collected{Collector: "device_details", Resources: resources}
+	}
+	apply(devices(taggedDevice("runner", "tag:ci"), taggedDevice("server", "tag:prod")),
+		details(deviceDetails("runner", "silver"), deviceDetails("server", "silver"), deviceDetails("unknown", "silver")))
+
+	posture := apply(details(deviceDetails("runner", "gold"), deviceDetails("server", "gold"), deviceDetails("unknown", "gold")))
+	if muted := mutedByResource(t, st, posture.ID); len(muted) != 3 || !muted["device_details/runner"] || muted["device_details/server"] || muted["device_details/unknown"] {
+		t.Fatalf("posture changes muted=%v, want only runner", muted)
+	}
+	if payloads := pendingPayloads(t, st, posture.ID); len(payloads) != 1 || strings.Contains(payloads[0], "runner") || !strings.Contains(payloads[0], "**server**") || !strings.Contains(payloads[0], "**unknown**") {
+		t.Fatalf("posture digest=%q", payloads)
+	}
+
+	share := apply(details(deviceDetails("runner", "gold", "guest"), deviceDetails("server", "gold"), deviceDetails("unknown", "gold")))
+	if muted := mutedByResource(t, st, share.ID); len(muted) != 1 || muted["device_details/runner"] {
+		t.Fatalf("share change muted=%v", muted)
+	}
+	if payloads := pendingPayloads(t, st, share.ID); len(payloads) != 1 || !strings.Contains(payloads[0], "guest@example.com") {
+		t.Fatalf("share digest=%q", payloads)
+	}
+
+	both := apply(details(deviceDetails("runner", "bronze"), deviceDetails("server", "gold"), deviceDetails("unknown", "gold")))
+	if muted := mutedByResource(t, st, both.ID); len(muted) != 1 || muted["device_details/runner"] {
+		t.Fatalf("combined posture and share change muted=%v", muted)
+	}
+	if payloads := pendingPayloads(t, st, both.ID); len(payloads) != 1 || !strings.Contains(payloads[0], "guest@example.com") || strings.Contains(payloads[0], "custom:tier") {
+		t.Fatalf("combined digest=%q", payloads)
+	}
+
+	retag := apply(devices(taggedDevice("runner", "tag:prod"), taggedDevice("server", "tag:ci")),
+		details(deviceDetails("runner", "gold"), deviceDetails("server", "silver"), deviceDetails("unknown", "gold")))
+	if muted := mutedByResource(t, st, retag.ID); len(muted) != 4 || muted["devices/runner"] || muted["devices/server"] || muted["device_details/runner"] || muted["device_details/server"] {
+		t.Fatalf("changes of re-tagged devices muted=%v", muted)
+	}
+	settled := apply(details(deviceDetails("runner", "silver"), deviceDetails("server", "gold"), deviceDetails("unknown", "gold")))
+	if muted := mutedByResource(t, st, settled.ID); len(muted) != 2 || muted["device_details/runner"] || !muted["device_details/server"] {
+		t.Fatalf("posture changes after re-tagging muted=%v, want only server", muted)
+	}
+}
+
+// TestDocumentedPosturePathMutesTheRecordedField keeps the field path the
+// monitoring guide shows for a posture attribute usable as a mute rule.
+func TestDocumentedPosturePathMutesTheRecordedField(t *testing.T) {
+	const documented = "postureAttributes.attributes.custom:tier"
+	for page, want := range map[string]string{"monitoring.md": "`" + documented + "`", "notifications.md": "`device_details." + documented + "`"} {
+		text, err := os.ReadFile("../../docs/" + page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(text), want) {
+			t.Fatalf("docs/%s does not show the field path %s", page, want)
+		}
+	}
+	ctx := context.Background()
+	st := testStore(t)
+	generation, err := st.SaveSettings(ctx, settings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddMuteRule(ctx, MuteField, "device_details."+documented); err != nil {
+		t.Fatal(err)
+	}
+	var batch ChangeBatchResult
+	for _, tier := range []string{"silver", "gold"} {
+		if batch, err = st.ApplyBatchWithBatch(ctx, generation, []model.Collected{{Collector: "device_details", Resources: []model.Resource{deviceDetails("server", tier)}}}, notify.Context{}.Digest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if muted := mutedByResource(t, st, batch.ID); !muted["device_details/server"] {
+		t.Fatalf("the documented path did not mute the recorded change: %+v", batch.Changes)
 	}
 }

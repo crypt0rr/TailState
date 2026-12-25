@@ -624,6 +624,7 @@ func (s *Store) recordChangeBatch(a *batchApply, results []model.Collected, dige
 		return ChangeBatchResult{}, err
 	}
 	mutes := newMuteSet(muteRules)
+	tags := a.tagSource(mutes)
 	// The digest receives only unmuted changes, with muted fields removed
 	// and severities computed on what is actually shown; History and the
 	// ledger keep every change and field, flagged when muted.
@@ -644,7 +645,11 @@ func (s *Store) recordChangeBatch(a *batchApply, results []model.Collected, dige
 			result.Attributed++
 			result.Changes[index].Attribution = attribution
 		}
-		muted, shown := mutes.evaluate(entry.Change, entry.Before.raw, entry.After.raw)
+		before, after, err := tags(entry)
+		if err != nil {
+			return ChangeBatchResult{}, err
+		}
+		muted, shown := mutes.evaluate(entry.Change, before, after)
 		if muted {
 			mutedCount++
 		} else {
@@ -674,15 +679,53 @@ func (a *batchApply) deviceIdentity(change model.Change, lookup AttributionResul
 	if change.Collector != "device_details" || lookup.Status != AttributionComplete || len(lookup.Entries) == 0 {
 		return nil, nil
 	}
-	var raw []byte
-	err := a.tx.QueryRowContext(a.ctx, "SELECT canonical_json FROM snapshots WHERE generation=? AND collector='devices' AND resource_id=?", a.generation, change.ResourceID).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	raw, err := a.deviceSnapshot(change.ResourceID)
+	if err != nil || raw == nil {
 		return nil, err
 	}
 	return [][]byte{raw}, nil
+}
+
+// deviceSnapshot returns the stored devices snapshot of a device, or nil when
+// there is none.
+func (a *batchApply) deviceSnapshot(resourceID string) ([]byte, error) {
+	var raw []byte
+	err := a.tx.QueryRowContext(a.ctx, "SELECT canonical_json FROM snapshots WHERE generation=? AND collector='devices' AND resource_id=?", a.generation, resourceID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return raw, err
+}
+
+// tagSource returns a function that looks up the snapshots carrying the tags
+// of a recorded change, before and after it, for the tag rules. They are the
+// change's own snapshots, except for a device_details change: its snapshots
+// hold no tags, so the device's are used. They are read here rather than taken
+// from deviceIdentity, because muting must not depend on the audit log lookup.
+//
+// When the batch also changed the device itself, that change's snapshots are
+// used, so a device that is being re-tagged counts as re-tagged for its
+// details too. A device without a devices snapshot has no known tags, and its
+// changes stay notified.
+func (a *batchApply) tagSource(mutes muteSet) func(recordedChange) (before, after []byte, err error) {
+	devices := map[string]recordedChange{}
+	if len(mutes.tags) > 0 {
+		for _, entry := range a.recorded {
+			if entry.Change.Collector == "devices" {
+				devices[entry.Change.ResourceID] = entry
+			}
+		}
+	}
+	return func(entry recordedChange) ([]byte, []byte, error) {
+		if len(mutes.tags) == 0 || entry.Change.Collector != "device_details" {
+			return entry.Before.raw, entry.After.raw, nil
+		}
+		if device, changed := devices[entry.Change.ResourceID]; changed {
+			return device.Before.raw, device.After.raw, nil
+		}
+		raw, err := a.deviceSnapshot(entry.Change.ResourceID)
+		return raw, raw, err
+	}
 }
 
 // insertEvent stores one recorded change of batchID with its bounded

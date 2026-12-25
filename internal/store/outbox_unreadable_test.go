@@ -3,10 +3,12 @@ package store
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/crypt0rr/tailstate/internal/notify"
 	"github.com/crypt0rr/tailstate/internal/secret"
 )
 
@@ -117,5 +119,53 @@ func TestUndecryptableDestinationDoesNotBlockDelivery(t *testing.T) {
 	}
 	if deliveries, err := st.DestinationDeliveries(ctx); err != nil || deliveries[1].ServiceURLUnreadable {
 		t.Fatalf("repaired delivery state=%#v err=%v", deliveries, err)
+	}
+}
+
+// TestCheckDestinationsNamesUnusableStoredURLs covers the check run at startup
+// and by doctor: only enabled destinations whose stored URL cannot deliver are
+// reported, each by name and with a fixed reason.
+func TestCheckDestinationsNamesUnusableStoredURLs(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	foreign, err := secret.NewBox(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An older release stored these URLs; this one no longer saves them.
+	const unsigned = "teams://?host=https%3A%2F%2Fprod-00.westus.logic.azure.com%2Fworkflows%2Fhidden%2Finvoke"
+	add := func(name, storedURL string, box *secret.Box, enabled bool) int64 {
+		t.Helper()
+		id, err := st.SaveDestination(ctx, NotificationDestination{Name: name, ServiceURL: "generic://notify.example/path", Enabled: enabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := box.Seal(destinationBinding(id), storedURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.ExecContext(ctx, "UPDATE notification_destinations SET service_url_enc=? WHERE id=?", sealed, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	add("Healthy", "generic://notify.example/path", st.box, true)
+	add("Disabled", unsigned, st.box, false)
+	rejected := add("Team alerts", unsigned, st.box, true)
+	unreadable := add("Stale key", "generic://notify.example/path", foreign, true)
+	leaky := add(unsigned, unsigned, st.box, true)
+	removed := add("Removed", unsigned, st.box, true)
+	if err := st.DeleteDestination(ctx, removed); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []DestinationProblem{
+		{ID: rejected, Name: "Team alerts", Reason: notify.DestinationURLRejected},
+		{ID: unreadable, Name: "Stale key", Reason: destinationURLUnreadable},
+		{ID: leaky, Name: "destination " + strconv.FormatInt(leaky, 10), Reason: notify.DestinationURLRejected},
+	}
+	problems, err := st.CheckDestinations(ctx)
+	if err != nil || !slices.Equal(problems, want) {
+		t.Fatalf("problems=%+v err=%v, want %+v", problems, err, want)
 	}
 }

@@ -157,13 +157,18 @@ docker compose exec tailstate /tailstate doctor -json
 ```
 
 The report checks the effective listener, secure-cookie and trusted-proxy
-pairing, setup/baseline state, and whether notifications are paused
+pairing, setup/baseline state, the stored URL of every enabled notification
+destination, and whether notifications are paused
 (`notifications_paused` when every destination is disabled,
 `notifications_no_destinations` when monitoring is configured but no
-destination exists). The Settings banner, these findings, and `/metrics` use
-one shared rule, so they always agree. When evidence ledger checkpoints are on,
-the report also has a finding for each state that needs attention (see
-[Checkpoint state](evidence.md#checkpoint-state)). In the official image
+destination exists). The Settings banner, these paused findings, and
+`/metrics` use one shared rule, so they always agree. A
+`notification_destination_unusable` warning names an enabled destination whose
+URL this release does not accept or cannot decrypt; the service also logs
+`notification destination cannot deliver` for it at startup (see
+[URL validation](notifications.md#url-validation)). When evidence ledger
+checkpoints are on, the report also has a finding for each state that needs
+attention (see [Checkpoint state](evidence.md#checkpoint-state)). In the official image
 (`TAILSTATE_CONTAINER=1`, set by the Dockerfile and `compose.yaml`) the
 wildcard container listener is reported as the informational
 `container_listener` finding instead of a warning, because Docker port

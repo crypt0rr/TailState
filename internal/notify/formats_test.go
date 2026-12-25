@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nicholas-fedor/shoutrrr/pkg/router"
+
 	"github.com/crypt0rr/tailstate/internal/model"
 )
 
@@ -124,6 +126,31 @@ func TestPlainOutputHasNoMarkdownControlSyntax(t *testing.T) {
 	}
 }
 
+// TestEveryShoutrrrSchemeHasAFormat compares the format map with the schemes
+// the pinned Shoutrrr registers. A scheme an update adds would otherwise
+// receive raw Markdown unnoticed, and one it removes or renames would leave a
+// format that no destination can use.
+func TestEveryShoutrrrSchemeHasAFormat(t *testing.T) {
+	registered := map[string]bool{}
+	for _, scheme := range (&router.ServiceRouter{}).ListServices() {
+		registered[scheme] = true
+		if _, ok := schemeFormats[scheme]; !ok {
+			t.Errorf("Shoutrrr registers %q, but schemeFormats has no format for it", scheme)
+		}
+	}
+	if len(registered) == 0 {
+		t.Fatal("Shoutrrr lists no registered schemes")
+	}
+	for scheme, format := range schemeFormats {
+		if !registered[scheme] {
+			t.Errorf("schemeFormats has a format for %q, which Shoutrrr does not register", scheme)
+		}
+		if normalized, err := ValidateFormat(format); err != nil || normalized == FormatAuto {
+			t.Errorf("schemeFormats[%q]=%q is not an explicit format", scheme, format)
+		}
+	}
+}
+
 func TestFormatSelectionByServiceAndOverride(t *testing.T) {
 	cases := map[string]string{
 		"slack://hooks/a/b/c":                                  FormatSlack,
@@ -138,6 +165,10 @@ func TestFormatSelectionByServiceAndOverride(t *testing.T) {
 		"smtp://user:pass@host:25/?to=a@b":                     FormatPlain,
 		"pushover://shoutrrr:token@user":                       FormatPlain,
 		"matrix://:token@matrix.example/":                      FormatPlain,
+		"hangouts://chat.googleapis.com/v1/x":                  FormatSlack,
+		"mqtts://broker.example/topic":                         FormatPlain,
+		"xmpps://user:pass@xmpp.example/?to=a@b":               FormatPlain,
+		"homeassistant://token@ha.example":                     FormatMarkdown,
 		"ntfy://ntfy.sh/topic":                                 FormatPlain,
 		"ntfy://ntfy.sh/topic?markdown=yes":                    FormatMarkdown,
 		"smtp://user:pass@host:25/?to=a@b&usehtml=yes":         FormatPlain,

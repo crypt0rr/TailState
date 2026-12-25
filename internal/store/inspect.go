@@ -152,29 +152,12 @@ func (s *ReadOnlyStore) EvidenceCheckpointHealth(ctx context.Context) (EvidenceC
 	return s.store.EvidenceCheckpointHealth(ctx)
 }
 
-// EnabledDestinationURLs returns the decrypted URLs of the enabled
-// notification destinations so diagnostics can check their parameters. The
-// URLs carry credentials: callers must derive bounded findings from them and
-// never print them.
-func (s *ReadOnlyStore) EnabledDestinationURLs(ctx context.Context) ([]string, error) {
+// CheckDestinations checks the stored service URLs using read-only queries.
+func (s *ReadOnlyStore) CheckDestinations(ctx context.Context) ([]DestinationProblem, error) {
 	if s == nil || s.store == nil {
 		return nil, errors.New("read-only store is unavailable")
 	}
-	destinations, err := s.store.ListDestinations(ctx)
-	if err != nil {
-		return nil, err
-	}
-	urls := make([]string, 0, len(destinations))
-	for _, destination := range destinations {
-		if !destination.Enabled {
-			continue
-		}
-		if destination.ServiceURLUnreadable {
-			return nil, fmt.Errorf("service URL of notification destination %d cannot be decrypted with the current master key", destination.ID)
-		}
-		urls = append(urls, destination.ServiceURL)
-	}
-	return urls, nil
+	return s.store.CheckDestinations(ctx)
 }
 
 // Close releases the read-only database connection.

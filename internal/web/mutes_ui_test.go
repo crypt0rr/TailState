@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
@@ -78,5 +79,83 @@ func TestMuteRulesAreManagedInSettingsWithCSRF(t *testing.T) {
 	}
 	if unknown := coveragePost(t, server, "/settings/mutes", url.Values{"_csrf": {csrf}, "action": {"rename"}}, cookies); unknown.Code != http.StatusBadRequest {
 		t.Fatalf("unknown action status=%d", unknown.Code)
+	}
+}
+
+// TestMuteRuleSaveReportsItsEffectOnHistory guards the feedback after adding a
+// mute rule: how much of the recorded history it covers, that it matches
+// nothing, or that this could not be determined. The rule is saved in every
+// case, and its value is never repeated in the message.
+func TestMuteRuleSaveReportsItsEffectOnHistory(t *testing.T) {
+	server, st, db, cookies := webServerWithDatabase(t)
+	if server.mutePreviewBudget <= 0 {
+		t.Fatal("a new server gives the preview no time")
+	}
+	// A slow machine can need longer than the default for the first read.
+	server.mutePreviewBudget = time.Minute
+	ctx := context.Background()
+	csrf := coverageCSRF(t, cookies)
+	saved := 0
+	add := func(kind, value string) string {
+		t.Helper()
+		page := followFlash(t, server, cookies, coveragePost(t, server, "/settings/mutes", url.Values{"_csrf": {csrf}, "action": {"add"}, "current_password": {testAdminPassword}, "kind": {kind}, "value": {value}}, cookies))
+		saved++
+		if rules, err := st.ListMuteRules(ctx); err != nil || len(rules) != saved {
+			t.Fatalf("rules after adding %s %s=%+v err=%v", kind, value, rules, err)
+		}
+		_, message, _ := strings.Cut(page, `<div class="success" role="status">`)
+		message, _, _ = strings.Cut(message, "</div>")
+		return html.UnescapeString(message)
+	}
+	if got := add("collector", "keys"); got != "Mute rule added. History has no recorded changes yet to compare it with." {
+		t.Fatalf("message without History=%q", got)
+	}
+	generation, err := st.SaveSettings(ctx, store.Settings{Tailnet: "-", OAuthClientID: "client", OAuthClientSecret: "secret", MattermostURL: "https://mattermost.example/hooks/token", DeviceInterval: time.Minute, InventoryInterval: 5 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []struct{ version, os string }{{"1.0", "linux"}, {"1.1", "linux"}, {"1.2", "debian"}} {
+		if _, err := st.ApplyBatchWithBatch(ctx, generation, []model.Collected{{Collector: "devices", Resources: []model.Resource{{ID: "device-1", Type: "device", Name: "server", Data: map[string]any{"clientVersion": state.version, "os": state.os}}}}}, notify.Context{}.Digest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := add("field", "devices.clientVersion"); got != "Mute rule added. It would have muted 1 of the 2 changes in History (highest severity: low). In addition, 1 change would have been notified without some fields (highest severity: low)." {
+		t.Fatalf("message for a matching rule=%q", got)
+	}
+	if got := add("field", "devices.clientVerison"); got != "Mute rule added. It matches none of the 2 changes in History. If you expected a match, check its value." {
+		t.Fatalf("message for a rule without matches=%q", got)
+	}
+	if got := add("resource", "<b>nobody</b>"); strings.Contains(got, "nobody") {
+		t.Fatalf("message repeats the rule's value: %q", got)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE events SET changes_json='{'"); err != nil {
+		t.Fatal(err)
+	}
+	if got := add("collector", "devices"); got != "Mute rule added. Its effect on the changes in History could not be determined." {
+		t.Fatalf("message after a failed preview=%q", got)
+	}
+}
+
+func TestMutePreviewMessage(t *testing.T) {
+	for _, test := range []struct {
+		preview store.MutePreview
+		want    string
+	}{
+		{store.MutePreview{Incomplete: true}, "History could not be read in time, so its effect on recorded changes is not known."},
+		// The changes with unknown tags are among the examined ones.
+		{store.MutePreview{Examined: 2, Unknown: 2}, "It matches none of the 2 changes in History. If you expected a match, check its value. The tags of 2 changes are not known."},
+		{store.MutePreview{Examined: 4, PartlyMuted: 2, PartlyMutedSeverity: model.SeverityHigh}, "It would have fully muted none of the 4 changes in History, but 2 changes would have been notified without some fields (highest severity: high)."},
+		{
+			store.MutePreview{Examined: 1000, Muted: 1000, MutedSeverity: model.SeverityMedium, PartlyMuted: 1000, PartlyMutedSeverity: model.SeverityMedium, AlreadyMuted: 1000, Unknown: 1000, Approximate: true, Incomplete: true},
+			"It would have muted 1000 of the newest 1000 changes in History (highest severity: medium). In addition, 1000 changes would have been notified without some fields (highest severity: medium). Of these, 1000 had already been muted. The tags of 1000 changes are not known. Approximate: device_details changes are matched by each device's current tags. Older changes were not checked.",
+		},
+	} {
+		got := mutePreviewMessage(test.preview)
+		if got != test.want {
+			t.Fatalf("message for %+v\n got: %q\nwant: %q", test.preview, got, test.want)
+		}
+		if whole := "Mute rule added. " + got; len(whole) > flashMaxMessage {
+			t.Fatalf("message of %d bytes does not fit the flash cookie: %q", len(whole), whole)
+		}
 	}
 }

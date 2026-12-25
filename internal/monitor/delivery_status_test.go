@@ -2,14 +2,17 @@ package monitor
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/crypt0rr/tailstate/internal/model"
 	"github.com/crypt0rr/tailstate/internal/notify"
+	"github.com/crypt0rr/tailstate/internal/secret"
 	"github.com/crypt0rr/tailstate/internal/store"
 )
 
@@ -87,5 +90,63 @@ func TestProviderRetryAfterDelaysNextAttempt(t *testing.T) {
 	}
 	if latest := time.Now().Add(121 * time.Second); delivery.NextAttempt.After(latest) {
 		t.Fatalf("next attempt %s ignored the Retry-After hint", delivery.NextAttempt)
+	}
+}
+
+// TestCorrectingRejectedDestinationURLDeliversWaitingNotification guards an
+// upgrade to a Shoutrrr release that rejects a stored URL: the notification
+// waits with a fixed reason instead of being dead-lettered, and is delivered
+// once an administrator corrects the URL.
+func TestCorrectingRejectedDestinationURLDeliversWaitingNotification(t *testing.T) {
+	ctx := context.Background()
+	st, _, db := monitorTestStoreWithDB(t)
+	var received atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { received.Add(1) }))
+	defer provider.Close()
+	destinations, err := st.ListDestinations(ctx)
+	if err != nil || len(destinations) != 1 {
+		t.Fatalf("destinations=%+v err=%v", destinations, err)
+	}
+	destination := destinations[0]
+	box, err := secret.NewBox(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsigned, err := box.Seal(fmt.Sprintf("notification_destinations.service_url_enc:%d", destination.ID), "teams://?host=https%3A%2F%2Fprod-00.westus.logic.azure.com%2Fworkflows%2Fhidden%2Finvoke")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE notification_destinations SET service_url_enc=? WHERE id=?", unsigned, destination.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnqueueSystem(ctx, "waiting"); err != nil {
+		t.Fatal(err)
+	}
+	engine := New(st, "", "", "test", notify.New())
+	deliver := func() (status, reason string) {
+		t.Helper()
+		items, err := st.ClaimDueOutbox(ctx, 10)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("claimed=%+v err=%v", items, err)
+		}
+		engine.deliverItemWithLease(ctx, items[0], nil)
+		if err := db.QueryRowContext(ctx, "SELECT status,last_error FROM outbox").Scan(&status, &reason); err != nil {
+			t.Fatal(err)
+		}
+		return status, reason
+	}
+	if status, reason := deliver(); status != "pending" || reason != notify.DestinationURLRejected {
+		t.Fatalf("after a rejected URL status=%q reason=%q", status, reason)
+	}
+	destination.ServiceURL = strings.Replace(provider.URL, "http://", "generic://", 1) + "/hook?disabletls=true"
+	if _, err := st.SaveDestination(ctx, destination); err != nil {
+		t.Fatal(err)
+	}
+	// Skip the retry backoff.
+	if _, err := db.ExecContext(ctx, "UPDATE outbox SET next_attempt=first_attempt"); err != nil {
+		t.Fatal(err)
+	}
+	if status, reason := deliver(); status != "delivered" || reason != "" || received.Load() != 1 {
+		t.Fatalf("after the correction status=%q reason=%q received=%d", status, reason, received.Load())
 	}
 }

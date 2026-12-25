@@ -6,6 +6,7 @@
 package diagnostics
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -54,11 +55,20 @@ type Runtime struct {
 	BaselineReason         string
 	Destinations           int
 	EnabledDestinations    int
+	DestinationProblems    []DestinationProblem
 	DatabaseMissing        bool
 	SchemaVersion          int
 	SchemaMigrationPending bool
 	EvidenceCheckpoints    store.EvidenceCheckpointState
 	Storage                StorageRuntime
+}
+
+// DestinationProblem names an enabled notification destination whose stored
+// URL cannot deliver. Reason is a fixed text and never holds the URL.
+type DestinationProblem struct {
+	ID     int64
+	Name   string
+	Reason string
 }
 
 // StorageProfile is a safe, comparable view of the configured persistence
@@ -235,6 +245,14 @@ func Build(config boot.Config, runtime Runtime, request *http.Request) Report {
 	}
 	if checkpoint, found := checkpointFinding(runtime.EvidenceCheckpoints); found {
 		add(checkpoint)
+	}
+	for _, problem := range runtime.DestinationProblems {
+		add(Finding{
+			Code:        "notification_destination_unusable",
+			Severity:    SeverityWarning,
+			Summary:     fmt.Sprintf("Notification destination %q cannot deliver: %s.", problem.Name, problem.Reason),
+			Remediation: "Edit the destination in Settings, enter its URL in the provider's current format, and send a test. Otherwise disable or remove it.",
+		})
 	}
 	if runtime.Storage.DatabaseLimitBytes > 0 && runtime.Storage.StoragePressure >= 0.9 {
 		severity := SeverityWarning

@@ -36,10 +36,10 @@ validation or delivery after an upgrade. In particular:
   and a Lark token must be a single path segment.
 - MQTT topics cannot contain `+`, `#`, or a null character. MQTT and SMTP
   ports must be between 1 and 65535.
-- Rocket.Chat and Zulip reject unknown query keys. Queries cannot contain
-  malformed escapes or literal semicolons (except in ntfy), a setting cannot
-  appear under two spellings such as `title` and `Title`, and URLs cannot
-  end in a bare `#`.
+- Rocket.Chat, Zulip, Microsoft Teams, and Notifiarr reject unknown query
+  keys. Queries cannot contain malformed escapes or literal semicolons
+  (except in ntfy), a setting cannot appear under two spellings such as
+  `title` and `Title`, and URLs cannot end in a bare `#`.
 - A Matrix send joins each configured room before posting, even when the
   destination specifies a room ID. The account must be able to join the room.
   A send without configured rooms fails if the account has joined none.
@@ -47,16 +47,28 @@ validation or delivery after an upgrade. In particular:
   parameter. Use the signed URL from a workflow trigger that accepts requests
   without sign-in.
 
-After upgrading, use **Test** for every enabled destination in Settings and
-correct rejected URLs using the provider's current format. TailState does
-not rewrite stored destination URLs. For a self-hosted HTTPS endpoint, use
+TailState checks the stored URL of every enabled destination when it starts,
+in [`doctor`](operations.md#deployment-diagnostics), and on the Settings page.
+A destination whose URL is rejected is named there, never with its URL.
+TailState still starts, and the other destinations keep working.
+
+A notification for a rejected URL is recorded as "destination URL is not
+accepted by this release; edit the destination" and is not dead-lettered at
+once: it stays queued with the normal retries. Correct the URL in Settings,
+using the provider's current format, and the waiting notifications are
+delivered at their next retry, at most 72 minutes later. Those that have
+waited for 24 hours are dead-lettered. TailState does not rewrite stored
+destination URLs.
+
+The check only parses the URL. After upgrading, also use **Test** for every
+enabled destination in Settings. For a self-hosted HTTPS endpoint, use
 a certificate trusted by TailState; `disabletls` selects an unencrypted
 connection and must not be used to solve certificate verification failures.
 
 ## Message content and rendering
 
 - Every notification names the tailnet (prefixed by `TAILSTATE_INSTANCE_LABEL` when set) in its title and states when it was observed, in a compact UTC form such as `6 Oct 2026 09:14 UTC` (History and the API keep full RFC 3339 times): digests on their closing context line, other notifications on an `Observed at` line. With `TAILSTATE_PUBLIC_URL` set, digests link to their History batch (`/history?batch=<id>`) and health alerts and expiry warnings to `/status`. The Settings test message names the instance, tailnet, TailState version, and time.
-- Multiple changes in one poll become one digest, fanned out into one durable outbox item per enabled destination (subject to its [routing rules](#severity-and-routing)). The outbox stores a format-neutral message that is rendered when it is sent, in the format the receiving service displays: Slack mrkdwn for `slack` and `googlechat` (single-asterisk bold, no `###` headings, `<url|label>` links, and `&`, `<`, `>` escaped so a resource name cannot mention a channel), the Teams subset of Markdown for `teams` (see [Microsoft Teams](#microsoft-teams)), Telegram HTML for `telegram` (see [Telegram](#telegram)), plain text for `smtp`, `pushover`, `matrix`, `ntfy`, `gotify`, `signal`, `bark`, `join`, `lark`, `wecom`, `pushbullet`, `ifttt`, `opsgenie`, `pagerduty`, `mqtt`, `twilio`, `xmpp`, `signalgrid`, and `hass`, and Markdown for every other service (for example `mattermost`, `discord`, `rocketchat`, `zulip`, and `generic`). Each destination can override the automatic choice under **Edit destination** in Settings (Markdown, Slack mrkdwn, plain text, Microsoft Teams, or Telegram HTML); the Settings test message uses the same format. Each digest is fitted to the receiving service's message limit (for example 4,096 bytes for Telegram, Lark, and ntfy, 2,048 for WeCom, 1,500 for Twilio, 1,024 for Pushover, and 10,000 for Zulip) by dropping whole lines from the end and adding an explicit "lines omitted, see History" note. A `title` set in the URL counts toward the limit for the services that count it with the body (Discord, Mattermost, Telegram, Twilio, and Zulip). A digest near the Twilio limit is sent, and billed, as about 20 SMS segments, so consider a [routing rule](#severity-and-routing) for that destination. A message that is still too large, because Shoutrrr refuses to send it or the provider answers with HTTP 413, is dead-lettered immediately as "message too large for this destination" instead of being retried for 24 hours, so it does not hold back later alerts. A Zulip topic over the server's limit is reported the same way. A provider that answers with HTTP 400 instead is also dead-lettered immediately, with that status as the reason (see [Delivery semantics](#delivery-semantics)).
+- Multiple changes in one poll become one digest, fanned out into one durable outbox item per enabled destination (subject to its [routing rules](#severity-and-routing)). The outbox stores a format-neutral message that is rendered when it is sent, in the format the receiving service displays: Slack mrkdwn for `slack`, `googlechat`, and `hangouts` (single-asterisk bold, no `###` headings, `<url|label>` links, and `&`, `<`, `>` escaped so a resource name cannot mention a channel), the Teams subset of Markdown for `teams` (see [Microsoft Teams](#microsoft-teams)), Telegram HTML for `telegram` (see [Telegram](#telegram)), plain text for `smtp`, `pushover`, `matrix`, `ntfy`, `gotify`, `signal`, `bark`, `join`, `lark`, `wecom`, `pushbullet`, `ifttt`, `opsgenie`, `pagerduty`, `mqtt`, `mqtts`, `twilio`, `xmpp`, `xmpps`, and `signalgrid`, and Markdown for every other service (`mattermost`, `discord`, `rocketchat`, `zulip`, `homeassistant`, `notifiarr`, `generic`, and `logger`). Each destination can override the automatic choice under **Edit destination** in Settings (Markdown, Slack mrkdwn, plain text, Microsoft Teams, or Telegram HTML); the Settings test message uses the same format. Home Assistant shows its default persistent notification as Markdown; for a `homeassistant` URL that calls a notify action instead (such as `service=notify.mobile_app_phone`), choose plain text. Each digest is fitted to the receiving service's message limit (for example 4,096 bytes for Telegram, Lark, and ntfy, 2,048 for WeCom, 1,500 for Twilio, 1,024 for Pushover, and 10,000 for Zulip) by dropping whole lines from the end and adding an explicit "lines omitted, see History" note. A `title` set in the URL counts toward the limit for the services that count it with the body (Discord, Mattermost, Telegram, Twilio, and Zulip). A digest near the Twilio limit is sent, and billed, as about 20 SMS segments, so consider a [routing rule](#severity-and-routing) for that destination. A message that is still too large, because Shoutrrr refuses to send it or the provider answers with HTTP 413, is dead-lettered immediately as "message too large for this destination" instead of being retried for 24 hours, so it does not hold back later alerts. A Zulip topic over the server's limit is reported the same way. A provider that answers with HTTP 400 instead is also dead-lettered immediately, with that status as the reason (see [Delivery semantics](#delivery-semantics)).
 
 ## Example digest
 
@@ -474,21 +486,39 @@ Predictable noise is reduced in the digest without losing the audit trail:
   protected; adding one asks for the current administrator password, see
   [Step-up](security.md#step-up-for-persistence-granting-actions)). A rule
   mutes a collector (`dns`), one field path of a collector
-  (`devices.clientVersion`, which also covers nested paths below it, and
-  `device_details.deviceInvites`, which covers every invite such as
-  `deviceInvites[5861427050514914].tailnetId`), every
+  (`devices.clientVersion`, which also covers nested paths below it,
+  `device_details.postureAttributes.attributes.custom:tier` for one posture
+  attribute, and `device_details.deviceInvites`, which covers every invite
+  such as `deviceInvites[5861427050514914].tailnetId`), every
   device carrying a tag (`tag:ci`), or one resource by ID or exact name. A tag
   rule silences noise on tagged devices, never the act of tagging: a device
   created or removed while carrying the tag is muted, but a changed device is
   muted only when it carries the tag both before and after the change and its
   tags did not change, so re-tagging a device out of `tag:ci` or into it is
-  always notified. Muted changes are still recorded in History
+  always notified. A tag rule also mutes posture attribute changes of a tagged
+  device, judged by the device's latest recorded tags. It never mutes a
+  [device share](#device-shares), which gives someone outside the tailnet
+  access to the device: when one change touches both, only the share is
+  notified. To mute shares, add a `device_details.deviceInvites` field rule. A
+  tag rule does not cover auth keys that create devices with the tag. Muted
+  changes are still recorded in History
   and in the signed evidence ledger, flagged `muted` in the History page and in
   evidence exports, but are left out of digests; the digest states how many
   muted changes it omitted, and a batch of only muted changes sends nothing. A
   change whose fields are only partly muted is notified with its remaining
   fields. Rules apply to batches recorded after they are added; at most 200
   rules are kept.
+- **Mute preview:** after you add a rule, Settings shows how many of the
+  recorded changes in History it would have muted, how many would have been
+  notified without some of their fields, and the highest severity in each
+  group, so a rule that hides something important or matches nothing is
+  noticed at once. The preview uses the same evaluation as new changes and
+  looks at the new rule alone. It covers the newest 1,000 changes and reads for
+  at most two seconds; when older changes were not checked, the message says
+  so. For a tag rule, `device_details` changes are matched by each device's
+  current tags, because History does not record the tags it had at the time,
+  so the counts are marked approximate, and changes whose tags are not known
+  are counted separately. A preview that fails does not affect the saved rule.
 - **Fleet summarisation:** when the same field transition (for example
   `updateAvailable` false→true) affects at least 5 resources of a collector in
   one batch, the digest shows one line such as "143 devices: `updateAvailable`

@@ -166,6 +166,7 @@ func serveContext(ctx context.Context) error {
 	if notified {
 		slog.Info("TailState update notification queued", "version", version)
 	}
+	logDestinationProblems(ctx, st)
 	startEngine(ctx, engine)
 	defer func() {
 		cancel()
@@ -176,6 +177,22 @@ func serveContext(ctx context.Context) error {
 		return nil
 	} else {
 		return err
+	}
+}
+
+// logDestinationProblems logs every enabled destination whose stored URL
+// cannot deliver, by name and with a fixed reason. Monitoring and the other
+// destinations do not depend on it, so it never stops the service.
+func logDestinationProblems(ctx context.Context, st *store.Store) {
+	problems, err := st.CheckDestinations(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			slog.Error("check notification destinations", "error", err)
+		}
+		return
+	}
+	for _, problem := range problems {
+		slog.Warn("notification destination cannot deliver", "destination_id", problem.ID, "destination", problem.Name, "reason", problem.Reason)
 	}
 }
 
@@ -289,6 +306,13 @@ func doctor(args []string) error {
 			return fmt.Errorf("doctor evidence checkpoints: %w", checkpointErr)
 		}
 		runtime.EvidenceCheckpoints = checkpoints.State
+		problems, problemsErr := st.CheckDestinations(context.Background())
+		if problemsErr != nil {
+			return fmt.Errorf("doctor destinations: %w", problemsErr)
+		}
+		for _, problem := range problems {
+			runtime.DestinationProblems = append(runtime.DestinationProblems, diagnostics.DestinationProblem(problem))
+		}
 	}
 	if storage, storageErr := st.StorageMetrics(context.Background()); storageErr == nil {
 		runtime.Storage.DatabaseLimitBytes = storage.DatabaseLimitBytes

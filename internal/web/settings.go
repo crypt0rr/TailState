@@ -420,6 +420,11 @@ func (s *Server) diagnosticReport(ctx context.Context, request *http.Request) di
 	} else {
 		slog.Error("load evidence checkpoint state", "error", err)
 	}
+	if problems, err := s.store.CheckDestinations(ctx); err == nil {
+		for _, problem := range problems {
+			runtime.DestinationProblems = append(runtime.DestinationProblems, diagnostics.DestinationProblem(problem))
+		}
+	}
 	if metrics, err := s.store.StorageMetrics(ctx); err == nil {
 		limits := s.store.StorageLimits()
 		runtime.Storage = diagnostics.StorageRuntime{

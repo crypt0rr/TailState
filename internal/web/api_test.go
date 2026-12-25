@@ -700,6 +700,138 @@ func TestAPIHistoryFiltersAndCursorsMatchHistoryPage(t *testing.T) {
 	}
 }
 
+// TestInvalidHistoryQueryValuesAreNeverIgnoredSilently covers every filter
+// and paging parameter: a value that is present but not valid must not return
+// data as if it had been applied. The API and the signed download refuse it
+// and name the parameter; the History page stays usable and says so.
+func TestInvalidHistoryQueryValuesAreNeverIgnoredSilently(t *testing.T) {
+	f := newAPIFixture(t, 2)
+	token := f.createToken(t, store.ScopeHistoryRead, store.ScopeEvidenceRead)
+	for _, query := range []string{
+		"from=05/10/2026", "to=2026-13-40",
+		"severity=critical", "severity=high,low",
+		"batch=abc", "batch=0", "batch=-1", "batch=1.5",
+		"cursor=abc", "cursor=-1", "cursor=99999999999999999999",
+		"after=abc", "after=-1",
+		"limit=abc", "limit=0", "limit=-5", "limit=1.5", "limit=-99999999999999999999",
+	} {
+		name, _, _ := strings.Cut(query, "=")
+		for _, path := range []string{"/api/v1/history?", "/api/v1/evidence?"} {
+			response := apiGet(f.server, path+query, token)
+			var answer struct {
+				Error       string `json:"error"`
+				Description string `json:"error_description"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil {
+				t.Fatalf("%s%s: %d %v", path, query, response.Code, err)
+			}
+			if response.Code != http.StatusBadRequest || answer.Error != "invalid_request" || !strings.Contains(answer.Description, name+" value") {
+				t.Fatalf("%s%s: %d %+v", path, query, response.Code, answer)
+			}
+		}
+		if response := authGet(t, f.server, "/history/export?"+query, f.cookies); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), name+" value") {
+			t.Fatalf("download with %s: %d %s", query, response.Code, response.Body.String())
+		}
+		page := authGet(t, f.server, "/history?"+query, f.cookies)
+		message := flashText(t, page.Body.String(), "error")
+		if page.Code != http.StatusOK || !strings.Contains(message, "The "+name+" value must be") || !strings.Contains(message, "were ignored") || !strings.Contains(page.Body.String(), "history-batch-title") {
+			t.Fatalf("History page with %s: %d %q", query, page.Code, message)
+		}
+	}
+	// A client that sends several bad values learns about all of them.
+	if response := apiGet(f.server, "/api/v1/history?severity=critical&batch=abc", token); !strings.Contains(response.Body.String(), "severity value") || !strings.Contains(response.Body.String(), "batch value") {
+		t.Fatalf("two invalid values: %s", response.Body.String())
+	}
+	// Evidence pages only towards older batches, so it cannot honor "after".
+	for _, response := range []*httptest.ResponseRecorder{
+		apiGet(f.server, "/api/v1/evidence?after=1", token),
+		authGet(t, f.server, "/history/export?after=1", f.cookies),
+	} {
+		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "does not support the after value") {
+			t.Fatalf("evidence with after: %d %s", response.Code, response.Body.String())
+		}
+	}
+}
+
+// TestUsualHistoryQueryValuesStayValid keeps working clients working: severity
+// is not case-sensitive, 0 starts at the newest batch, empty values count as
+// absent, and a limit above the maximum is reduced to it.
+func TestUsualHistoryQueryValuesStayValid(t *testing.T) {
+	f := newAPIFixture(t, 2)
+	token := f.createToken(t, store.ScopeHistoryRead, store.ScopeEvidenceRead)
+	for _, test := range []struct {
+		query    string
+		severity string
+		limit    int
+		batches  int
+	}{
+		{query: "severity=Medium", severity: "medium", limit: 100, batches: 2},
+		{query: "severity=HIGH", severity: "high", limit: 100},
+		{query: "cursor=0", limit: 100, batches: 2},
+		{query: "after=0", limit: 100, batches: 2},
+		{query: "severity=&batch=&cursor=&after=&limit=&from=&to=", limit: 100, batches: 2},
+		{query: "limit=1", limit: 1, batches: 1},
+		{query: "limit=100", limit: 100, batches: 2},
+		{query: "limit=1000", limit: 100, batches: 2},
+		{query: "limit=99999999999999999999", limit: 100, batches: 2},
+	} {
+		response := apiGet(f.server, "/api/v1/evidence?"+test.query, token)
+		var pack store.EvidencePack
+		if err := json.Unmarshal(response.Body.Bytes(), &pack); err != nil {
+			t.Fatal(err)
+		}
+		if response.Code != http.StatusOK || pack.Filter.Severity != test.severity || pack.Filter.Limit != test.limit || len(pack.Batches) != test.batches {
+			t.Fatalf("evidence with %q: %d filter=%+v batches=%d", test.query, response.Code, pack.Filter, len(pack.Batches))
+		}
+		history := apiGet(f.server, "/api/v1/history?"+test.query, token)
+		if history.Code != http.StatusOK {
+			t.Fatalf("history with %q: %d %s", test.query, history.Code, history.Body.String())
+		}
+		if batches, _ := parseNDJSON(t, history.Body.String()); (len(batches) > 0) != (test.batches > 0) {
+			t.Fatalf("history with %q returned %d batches", test.query, len(batches))
+		}
+		page := authGet(t, f.server, "/history?"+test.query, f.cookies).Body.String()
+		if message := flashText(t, page, "error"); message != "" {
+			t.Fatalf("History page with %q: %q", test.query, message)
+		}
+	}
+}
+
+// TestFarFutureEndDateSelectsEveryBatch guards the common "no end date" value
+// 9999-12-31. Its exclusive bound would be in the year 10000 and match
+// nothing, so a signed pack would claim that no changes happened. The bound is
+// left out, and the signed filter does not name one that was not applied.
+func TestFarFutureEndDateSelectsEveryBatch(t *testing.T) {
+	f := newAPIFixture(t, 3)
+	token := f.createToken(t, store.ScopeHistoryRead, store.ScopeEvidenceRead)
+	for _, test := range []struct{ query, from, until string }{
+		{query: "to=9999-12-31"},
+		{query: "from=2020-01-01&to=9999-12-31", from: "2020-01-01T00:00:00Z"},
+		{query: "to=9999-12-30", until: "9999-12-31T00:00:00Z"},
+	} {
+		response := apiGet(f.server, "/api/v1/evidence?"+test.query, token)
+		if err := store.VerifyEvidencePack(response.Body.Bytes()); err != nil {
+			t.Fatalf("%s: %v", test.query, err)
+		}
+		var pack store.EvidencePack
+		if err := json.Unmarshal(response.Body.Bytes(), &pack); err != nil {
+			t.Fatal(err)
+		}
+		if len(pack.Batches) != f.batches || pack.Filter.From != test.from || pack.Filter.Until != test.until {
+			t.Fatalf("%s: %d of %d batches, filter=%+v", test.query, len(pack.Batches), f.batches, pack.Filter)
+		}
+		unfiltered, _ := parseNDJSON(t, apiGet(f.server, "/api/v1/history", token).Body.String())
+		ranged, _ := parseNDJSON(t, apiGet(f.server, "/api/v1/history?"+test.query, token).Body.String())
+		if len(ranged) == 0 || fmt.Sprint(batchIDs(ranged)) != fmt.Sprint(batchIDs(unfiltered)) {
+			t.Fatalf("%s: history returned %v, want %v", test.query, batchIDs(ranged), batchIDs(unfiltered))
+		}
+		page := authGet(t, f.server, "/history?"+test.query, f.cookies).Body.String()
+		if strings.Contains(page, "No changes match these filters") || flashText(t, page, "error") != "" {
+			t.Fatalf("%s: History page shows no changes", test.query)
+		}
+	}
+}
+
 // TestNewAPITokenIsShownOnceAfterRedirect guards E-030 under
 // Post/Redirect/Get: the secret appears only on the first page view after
 // the redirect, only for the session that created it, and is never placed

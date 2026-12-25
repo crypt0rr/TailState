@@ -544,11 +544,11 @@ func TestHistoryDateAndPagingHelpers(t *testing.T) {
 		t.Fatalf("cursor and after both set: %#v", cursorWins)
 	}
 	for _, query := range []string{"from=yesterday", "to=2026-13-01", "from=2026-10-01&to=bad"} {
-		if historyDateError(httptest.NewRequest(http.MethodGet, "/history?"+query, nil)) == "" {
+		if historyFilterError(httptest.NewRequest(http.MethodGet, "/history?"+query, nil)) == "" {
 			t.Fatalf("invalid date %q accepted silently", query)
 		}
 	}
-	if message := historyDateError(httptest.NewRequest(http.MethodGet, "/history?from=2026-10-01&to=2026-10-01", nil)); message != "" {
+	if message := historyFilterError(httptest.NewRequest(http.MethodGet, "/history?from=2026-10-01&to=2026-10-01", nil)); message != "" {
 		t.Fatalf("single-day range rejected: %q", message)
 	}
 }

@@ -311,35 +311,47 @@ curl -fsS -H "Authorization: Bearer $TAILSTATE_API_TOKEN" \
 with the same meaning (`collector`, `event_type`, `resource`, `severity`,
 `batch`, and the whole-UTC-day date range `from` and `to` as `YYYY-MM-DD`,
 `to` inclusive) and its paging (`cursor` for older batches; history also
-accepts `after` for newer batches). A malformed date is refused with `400`
-(`invalid_request`) instead of being ignored. History also accepts `limit`
-(1 to 100 batches, default 20). Evidence accepts `limit` as the History
-download does: the default is the largest pack (100 batches), a smaller
-positive value requests smaller parts, and a pack cut short reports
-`truncated` and the `next_cursor` to pass as `cursor` for the next part. A
-single batch that does not fit in a pack is refused with `413` (`too_large`);
-the answer names it in `skipped_batches` and carries the `next_cursor` that
-continues below it, so a client can export everything except that batch (see
-[Evidence packs](evidence.md#evidence-packs)). Each history
-line is either one `{"type":"batch",...}` object (batch metadata, the ledger
-sequence and hash, events with field diffs and redacted normalized
+accepts `after` for newer batches). A `to` of `9999-12-31` means no end date.
+History also accepts `limit` (1 to 100 batches, default 20). Evidence accepts
+`limit` as the History download does: the default is the largest pack (100
+batches), and a smaller value requests smaller parts.
+
+A `from`, `to`, `severity`, `batch`, `cursor`, `after`, or `limit` value that
+is present but not valid is refused with `400` (`invalid_request`) and a
+description that names the parameter, instead of being ignored. Severity is
+not case-sensitive, `cursor=0` and `after=0` start at the newest batch, a
+`limit` above 100 is reduced to 100, and an empty value counts as absent. An
+unknown `collector` or `event_type` is a valid filter that matches nothing.
+Evidence refuses every `after` value except `0`, because an export only
+continues towards older batches.
+
+An evidence pack that is cut short reports `truncated` and the `next_cursor` to
+pass as `cursor` for the next part. A single batch that does not fit in a pack
+is refused with `413` (`too_large`); the answer names it in `skipped_batches`
+and carries the `next_cursor` that continues below it, so a client can export
+everything except that batch (see
+[Evidence packs](evidence.md#evidence-packs)).
+
+Each history line is either one `{"type":"batch",...}` object (batch metadata,
+the ledger sequence and hash, events with field diffs and redacted normalized
 snapshots, and per-destination delivery status by destination ID and name)
 or the final `{"type":"page",...}` trailer with `has_next`, `next_cursor`, and
 a ready-made `next` path towards older batches; `has_prev`, `prev_cursor`, and
 a `prev` path towards newer batches (both paths keep the filters and limit);
-and the `bytes_read` and
-`byte_limit` of the History page budget (`TAILSTATE_HISTORY_PAGE_LIMIT_BYTES`).
+and the `bytes_read` and `byte_limit` of the History page budget
+(`TAILSTATE_HISTORY_PAGE_LIMIT_BYTES`).
 A page stops at that budget, so follow `next` until `has_next` is false to
 read everything without duplicates. A batch that is larger than the whole
 budget on its own fits on no page. The trailer then lists its ID in
 `skipped_batches` and sets `truncated`, and `next` and `prev` continue past it,
 so every matching batch is either returned or named exactly once. Read a named
 batch in parts with `batch=<id>` and a narrower filter such as `collector` or
-`resource`. Each response is built completely before
-it is sent. Token checks, status, history, and evidence are pure reads served
-from the read-only database pool, so the API keeps answering while a
-collector or cleanup holds the writer; the once-a-minute "last used" update
-is best effort and bounded.
+`resource`.
+
+Each response is built completely before it is sent. Token checks, status,
+history, and evidence are pure reads served from the read-only database pool,
+so the API keeps answering while a collector or cleanup holds the writer; the
+once-a-minute "last used" update is best effort and bounded.
 
 Only `Authorization: Bearer <token>` authenticates the API; browser session
 cookies do not. A missing, unknown, revoked, or expired token receives `401`

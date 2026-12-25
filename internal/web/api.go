@@ -311,13 +311,13 @@ func (s *Server) apiHistory(w http.ResponseWriter, r *http.Request) {
 	if !s.apiAuthorize(w, r, store.ScopeHistoryRead) {
 		return
 	}
-	if !historyDatesValid(r) {
-		apiError(w, http.StatusBadRequest, "invalid_request", "Dates must use the YYYY-MM-DD format.")
+	if problems := historyQueryProblems(r.URL.Query()); len(problems) > 0 {
+		apiError(w, http.StatusBadRequest, "invalid_request", strings.Join(problems, " "))
 		return
 	}
 	filter := historyFilter(r)
-	if limit, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && limit > 0 {
-		filter.Limit = min(limit, 100)
+	if limit, ok := historyLimit(r.URL.Query().Get("limit")); ok {
+		filter.Limit = limit
 	}
 	page, err := s.store.ListHistory(r.Context(), filter)
 	if err != nil {
@@ -375,8 +375,8 @@ func (s *Server) apiEvidence(w http.ResponseWriter, r *http.Request) {
 	if !s.apiAuthorize(w, r, store.ScopeEvidenceRead) {
 		return
 	}
-	if !historyDatesValid(r) {
-		apiError(w, http.StatusBadRequest, "invalid_request", "Dates must use the YYYY-MM-DD format.")
+	if problems := evidenceQueryProblems(r.URL.Query()); len(problems) > 0 {
+		apiError(w, http.StatusBadRequest, "invalid_request", strings.Join(problems, " "))
 		return
 	}
 	pack, err := s.store.ExportEvidencePack(r.Context(), evidenceExportFilter(r))

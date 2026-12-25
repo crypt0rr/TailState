@@ -98,6 +98,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, next, http.StatusSeeOther)
 		return
 	}
+	if s.sessionMayBeWithheld(r, next) {
+		s.render(w, "reload", pageData{ReloadURL: loginURL(next) + "&" + reloadedParameter + "=1"})
+		return
+	}
 	s.renderCredential(w, r, "login", credentialActionLogin, pageData{Next: next})
 }
 

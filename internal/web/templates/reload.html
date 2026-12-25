@@ -1,0 +1,13 @@
+{{define "title"}}Opening TailState{{end}}
+{{define "head"}}
+  {{- /* A page of this site starts the next request, so the browser sends the
+       SameSite=Strict session cookie that it withheld from a link on another
+       site. An HTTP redirect would not change that. */}}
+  <meta http-equiv="refresh" content="0;url={{.ReloadURL}}">
+{{- end}}
+{{define "content"}}
+<section class="card">
+  <h1>Opening the page you requested</h1>
+  <p>If nothing happens, <a href="{{.ReloadURL}}">continue to TailState</a>.</p>
+</section>
+{{end}}

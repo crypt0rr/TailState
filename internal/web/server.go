@@ -93,6 +93,8 @@ type pageData struct {
 	Version                         string
 	// Next is a validated same-site page to return to after login.
 	Next string
+	// ReloadURL is the login address that the reload page opens once more.
+	ReloadURL string
 	// Page names the template being rendered. The shared layout uses it to
 	// choose the navigation and mark the active link.
 	Page string
@@ -139,7 +141,7 @@ type pageData struct {
 
 func New(config boot.Config, st *store.Store, engine *monitor.Engine) (*Server, error) {
 	templates := map[string]*template.Template{}
-	for _, name := range []string{"setup", "login", "reset", "settings", "status", "history"} {
+	for _, name := range []string{"setup", "login", "reload", "reset", "settings", "status", "history"} {
 		parsed, err := template.New(name).Funcs(templateFuncs()).ParseFS(assets, "templates/layout.html", "templates/"+name+".html")
 		if err != nil {
 			return nil, err

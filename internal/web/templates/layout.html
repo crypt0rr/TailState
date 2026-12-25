@@ -2,9 +2,9 @@
   Shared page layout. Every page template defines "title" and "content" and
   may define "head" for extra head elements. Pages are rendered by executing
   "layout". Authenticated pages (status, history, settings) get the primary
-  navigation and the logout form; credential pages (setup, login, reset) get
-  the same header without navigation. No inline scripts or styles: the
-  Content-Security-Policy forbids them.
+  navigation and the logout form; credential pages (setup, login, reset) and
+  the reload page before login get the same header without navigation. No
+  inline scripts or styles: the Content-Security-Policy forbids them.
 */}}
 {{/* "when" renders a timeView: absolute UTC time plus a relative hint. */}}
 {{define "when"}}{{if .Valid}}<time datetime="{{.ISO}}">{{.UTC}}</time> <span class="relative-time">({{.Relative}})</span>{{else}}—{{end}}{{end}}
@@ -38,7 +38,7 @@
   </nav>
   {{- end}}
 </header>
-<main{{if eq .Page "setup" "login" "reset"}} class="narrow"{{end}}>
+<main{{if eq .Page "setup" "login" "reload" "reset"}} class="narrow"{{end}}>
 {{template "content" .}}
 </main>
 </body>

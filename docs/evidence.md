@@ -61,6 +61,8 @@ The audit verifies the whole chain first, then exits with code 3 if the ledger e
 
 A checkpoint proves the head as it was when the checkpoint was sent. It cannot prove entries that were never checkpointed, and an attacker who holds both the master key and the signing key can still issue new checkpoints. It does make a truncated or rewritten tail detectable for anyone who kept an earlier checkpoint.
 
+Restoring a backup looks the same as a rewritten tail. The restored ledger ends where it ended when the backup was taken, and new entries then reuse the sequence numbers after that point with different hashes. An audit against a checkpoint sent after the backup can therefore fail although nobody tampered with the ledger, and TailState can send a second signed checkpoint for a sequence it announced before the restore. Checkpoints sent before the backup was taken still match. Record every restore as described in [What a restore brings back](operations.md#what-a-restore-brings-back), so that anyone who holds a later checkpoint can explain the failure.
+
 The settings and the last checkpoint are stored in the existing `meta` table, so the feature adds no schema change. v0.20 releases ignore the repeat and the recorded delivery, and keep working with the rest after an image rollback; a checkpoint they send has the state `unknown` after the next upgrade, and because its destination is not recorded either, choosing another destination does not send it again: the new destination receives the next checkpoint. Releases before this feature ignore the setting and reject the `-min-sequence` and `-expect-head` flags; checkpoints that were already delivered remain valid and can still be checked against the public key.
 
 ### Checkpoint state

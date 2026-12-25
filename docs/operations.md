@@ -227,7 +227,8 @@ The snapshot is a plain SQLite database protected by the same master key. To
 restore it, stop TailState, verify it with `sha256sum -c`, replace
 `tailstate.db` in the data directory with the snapshot (remove any
 `tailstate.db-wal` and `tailstate.db-shm` left beside the old file), keep the
-file owned by the service user with mode `0600`, and start the service.
+file owned by the service user with mode `0600`, and start the service. Then go
+through [What a restore brings back](#what-a-restore-brings-back).
 
 Back up `secrets/tailstate_master_key` separately and securely. A backup is
 only useful with the matching master key: TailState intentionally refuses to
@@ -260,14 +261,28 @@ curl -fsS http://127.0.0.1:8080/readyz
 The service is restarted only after a successful restore. The script then waits
 up to two minutes for the container's Docker health check to report `healthy`.
 The Compose health check first runs 30 seconds after start, so a healthy restore
-takes about that long to report. A service without a Docker health check cannot
-pass this wait. If the service exits, restarts, reports `unhealthy`, or is still
-not healthy at the deadline, the script stops it and exits non-zero with a
-`master key or database mismatch?` hint. The usual cause is an archive taken
-with a different master key, so check that the key file the service mounts is
-the one the archive was taken with. The data volume has already been replaced by
-then: after you fix the key, start the service with `docker compose up -d`, or
-restore the pre-restore archive instead.
+takes about that long to report.
+
+After it has stopped the service, the script can fail in two different ways, and
+its message says which one applies. Whenever it has made the pre-restore archive,
+it also prints the path of that archive.
+
+- `The data was restored, but ...`: the data volume holds the restored data, and
+  only the service did not come up. Do not restore again. Either the service
+  could not be started, for example because another process took its port, or it
+  exited, restarted, reported `unhealthy`, or was not healthy at the deadline,
+  in which case the script stopped it. The message names the reason, and
+  `docker compose logs tailstate` shows more. One possible cause is an archive
+  taken with a different master key: check that the key file the service mounts
+  is the one the archive was taken with. An archive with an older schema may
+  need longer than the deadline to migrate. A service without a Docker health
+  check cannot pass this wait. After you fix the cause, start the service with
+  `docker compose up -d --force-recreate tailstate`, or restore the pre-restore
+  archive instead. Recreating the container keeps the data volume. Without it,
+  some Docker versions start the container without its published port after a
+  start that failed because that port was taken.
+- `restore failed`: the restore itself did not complete, for example because it
+  was interrupted, and the service was not started again.
 
 The replacement is staged inside the data volume and applied with
 same-filesystem renames; if a rename fails, the script rolls the previous
@@ -276,9 +291,48 @@ still fails, the service remains stopped; inspect the pre-restore archive before
 starting it.
 
 After a restore, sign in and verify that the expected History, evidence,
-notification destinations, and monitoring settings are present. Keep the
+notification destinations, and monitoring settings are present, and go through
+[What a restore brings back](#what-a-restore-brings-back). Keep the
 pre-restore archive until that verification is complete. Run a restore drill
 in a disposable project before relying on the procedure for an outage.
+
+### What a restore brings back
+
+A restore returns the whole database to the moment of the backup, including
+access that you have taken away since. This applies to both methods: the
+archive that `scripts/restore.sh` restores and an `admin backup` snapshot that
+you put in place of `tailstate.db`. These work again as soon as the service
+starts:
+
+- API tokens that you revoked after the backup, until they expire;
+- sessions that were signed in at the time of the backup, until they expire;
+- the administrator password of that time (a later password no longer works);
+- notification destinations that you removed after the backup, enabled as they
+  were and with their service URL.
+
+Settings, mute rules, and notifications that were still waiting for delivery
+are those of the backup too, so a message that was already delivered can arrive
+a second time. Do this before you give other people access to the service again:
+
+1. Sign in with the password of the time of the backup. If you do not have it,
+   use [`admin reset`](#command-line).
+2. Change the administrator password in Settings. This signs out every other
+   session and revokes every API token, as a password reset does. Then create
+   new API tokens for the clients that need one.
+3. Compare the notification destinations with what you expect, and remove those
+   you had removed before. If you removed one because its URL leaked, revoke the
+   URL at the provider as well.
+4. Check the mute rules and the monitoring settings. Enter the OAuth client
+   secret and the webhook secret again if you rotated them after the backup.
+5. If you use [ledger checkpoints](evidence.md#ledger-checkpoints), write down
+   when the backup was taken and when you restored it, and tell the people who
+   keep checkpoints. `evidence audit` can fail for a checkpoint that was sent
+   between those two times, because the restored ledger ends earlier and its new
+   entries get different hashes.
+
+Everything recorded or created after the backup is gone, such as History, API
+tokens, and destinations. Changes in the tailnet since the backup are detected
+again on the first poll and reported with the time of that poll.
 
 ## Storage, retention, and compaction
 
@@ -312,7 +366,14 @@ lifetime, and `compact` refuses to run (exit code `1`) while that lock is held.
 It opens the database like `admin reset` (never creates or migrates it),
 writes a compacted copy beside it with `VACUUM INTO`, verifies the copy, and
 only then replaces the original, so an interrupted run leaves the original in
-place. It also refuses if another process still has the database open.
+place. Ctrl-C or `docker stop` ends the command with exit code `1` and removes
+the unfinished copy, for `admin backup` as well. A run that was killed (`SIGKILL`
+or a power failure) cannot do that: the next compaction removes the
+`.tailstate-compact-*` files it left. The `.tailstate-backup-*` files that a
+killed backup leaves in the directory of `-out` are never removed automatically,
+because another backup may still be writing one; delete them yourself when no
+backup is running. `compact` also refuses if another process still has the
+database open.
 Compaction and `admin reset` exclude each other through
 `tailstate.db.maintenance.lock`: while a compaction runs, `reset` refuses (exit
 code `1`) rather than writing a token that the replacement would discard, and a
@@ -401,13 +462,15 @@ sudo systemctl start tailstate
 ```
 
 `admin reset` runs the same way while the service is up. Running `admin compact`
-as root keeps the owner and group of the database it replaces. Earlier releases
-left the rewritten database owned by root, and the service then could not open
-it (`permission denied` on `/var/lib/tailstate/tailstate.db`). If that happens,
-restore the owner from the state directory and start the service again:
+as root keeps the owner and group of the database it replaces. Every command
+that takes a lock file also gives that file (`tailstate.db.lock` or
+`tailstate.db.maintenance.lock`) the owner of the database when it runs as root,
+even if the command then fails. Earlier releases left the rewritten database or
+a new lock file owned by root, and the service then could not open it
+(`permission denied` on `/var/lib/tailstate/tailstate.db` or
+`tailstate.db.lock`). If that happens, restore the owner from the state
+directory and start the service again:
 
 ```console
-sudo chown --reference=/var/lib/tailstate /var/lib/tailstate/tailstate.db
+sudo chown --reference=/var/lib/tailstate /var/lib/tailstate/tailstate.db /var/lib/tailstate/tailstate.db.lock
 ```
-
-Check `tailstate.db.lock` the same way if the journal reports it.

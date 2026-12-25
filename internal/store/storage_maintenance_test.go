@@ -598,6 +598,82 @@ func TestCompactRefusesWhileResetHoldsMaintenanceLock(t *testing.T) {
 	}
 }
 
+// TestCanceledCompactKeepsOriginalDatabase proves that an interrupt which
+// arrives after the copy is finished, during the steps that cannot be stopped
+// halfway, still ends the compaction before the original is replaced.
+func TestCanceledCompactKeepsOriginalDatabase(t *testing.T) {
+	path, box := backupTestStore(t)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	t.Cleanup(func() { compactBeforeReplace = nil })
+	compactBeforeReplace = func(string) error { cancel(); return nil }
+	if _, err := Compact(ctx, path, box, CompactOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled compaction err=%v", err)
+	}
+	if after, err := os.Stat(path); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("canceled compaction replaced the database: %v", err)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".tailstate-*")); len(leftovers) != 0 {
+		t.Fatalf("canceled compaction left temporary files: %v", leftovers)
+	}
+}
+
+// TestCompactRemovesStaleCopiesOnlyWithItsLocks covers the copies that a killed
+// compaction leaves behind. A later compaction removes them, but only once it
+// holds the maintenance lock, because a copy may otherwise belong to a run that
+// is still writing it. Backup files are never touched: backups take no lock.
+func TestCompactRemovesStaleCopiesOnlyWithItsLocks(t *testing.T) {
+	path, box := backupTestStore(t)
+	ctx := context.Background()
+	dir := filepath.Dir(path)
+	stale := []string{".tailstate-compact-1234.db", ".tailstate-compact-1234.db-journal"}
+	kept := []string{".tailstate-backup-1234.db", ".tailstate-backup-1234.db-journal", "tailstate-compact-notes.txt"}
+	for _, name := range append(append([]string(nil), stale...), kept...) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("leftover"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exists := func(name string) bool {
+		_, err := os.Lstat(filepath.Join(dir, name))
+		return err == nil
+	}
+
+	other, err := LockMaintenanceExclusive(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, compactErr := Compact(ctx, path, box, CompactOptions{})
+	if err := other.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(compactErr, ErrMaintenanceBusy) {
+		t.Fatalf("compact while the maintenance lock is held err=%v", compactErr)
+	}
+	for _, name := range stale {
+		if !exists(name) {
+			t.Fatalf("refused compaction removed %s", name)
+		}
+	}
+
+	if _, err := Compact(ctx, path, box, CompactOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range stale {
+		if exists(name) {
+			t.Fatalf("compaction left %s behind", name)
+		}
+	}
+	for _, name := range kept {
+		if !exists(name) {
+			t.Fatalf("compaction removed %s", name)
+		}
+	}
+}
+
 // claimedDatabase returns a closed database that has an administrator, so an
 // admin reset has a token it is allowed to issue.
 func claimedDatabase(t *testing.T) (string, *secret.Box) {

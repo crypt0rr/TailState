@@ -28,16 +28,18 @@ git diff --check
 ```
 
 When changing workflows, scripts, or the Dockerfile, run the same linters as
-the CI `lint` job (versions are pinned in `.github/workflows/ci.yml`):
+the CI `lint` job. Their versions are pinned only in `.github/workflows/ci.yml`;
+`ci_image` reads them from there:
 
 ```console
+ci_image() { grep -om1 "$1:[^ ]*" .github/workflows/ci.yml; }
 shellcheck -S warning scripts/*.sh
-docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -no-color
-docker run --rm -i hadolint/hadolint:v2.15.1 < Dockerfile
-docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/zizmorcore/zizmor:1.32.0 \
+docker run --rm -v "$PWD:/repo" -w /repo "$(ci_image rhysd/actionlint)" -no-color
+docker run --rm -i "$(ci_image hadolint/hadolint)" < Dockerfile
+docker run --rm -v "$PWD:/repo" -w /repo "$(ci_image ghcr.io/zizmorcore/zizmor)" \
   --offline --min-severity low --config .github/zizmor.yml .github/workflows
 docker run --rm --entrypoint promtool -v "$PWD/docs/prometheus:/rules:ro" \
-  prom/prometheus:v3.15.0 check rules /rules/alerts.yml
+  "$(ci_image prom/prometheus)" check rules /rules/alerts.yml
 ```
 
 When changing dependency declarations or the Renovate configuration, also
@@ -130,4 +132,5 @@ that section to the version and date and add its `- **Schema:**` and
 entry is missing either line. A release that migrates the schema is a minor
 release, and [UPGRADING.md](UPGRADING.md#schema-history) gets a new row and a
 [migration details](UPGRADING.md#migration-details) entry. After the release
-is published, point the pinned `TAILSTATE_IMAGE` in `.env.example` at it.
+is published, point the pinned `TAILSTATE_IMAGE` in `.env.example` and in the
+README example at it; a test keeps the two equal.

@@ -2,9 +2,12 @@ package notify
 
 import (
 	"context"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -117,6 +120,68 @@ func TestSendGenericWebhook(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("payload %q missing %q", body, want)
 		}
+	}
+}
+
+// TestUnknownURLKeysAreRejected guards the statement in docs/notifications.md
+// that a misspelled query key is refused when a destination is saved, except
+// for the services that accept any key.
+func TestUnknownURLKeysAreRejected(t *testing.T) {
+	const unknown = "tailstateunknown=1"
+	for _, serviceURL := range []string{
+		discordURL + "?", slackURL + "?", telegramURL + "&", gotifyURL + "?", pushoverURL + "?", ntfyURL + "?", pushbulletURL + "?",
+		teamsURL + "&", wecomURL + "?", opsgenieURL + "?",
+		"mattermost://mattermost.example/hooktoken?",
+		"matrix://:token@matrix.example/?rooms=!room:matrix.example&",
+		"notifiarr://apikey?channel=123456789&",
+		"rocketchat://rocketchat.example/token/token2?",
+		"zulip://bot%40example.com:key@zulip.example/?stream=ops&",
+		"mqtt://broker.example/topic?",
+		"smtp://mail.example:25/?from=a@example.com&to=b@example.com&",
+	} {
+		if err := Validate(strings.TrimRight(serviceURL, "?&")); err != nil {
+			t.Fatalf("sample URL is invalid: %v", err)
+		}
+		if err := Validate(serviceURL + unknown); err == nil {
+			t.Errorf("%s accepts an unknown query key", RedactURL(serviceURL))
+		}
+	}
+	for _, serviceURL := range []string{"generic://hooks.example/x?", "logger://?", googleChatURL + "&"} {
+		if err := Validate(serviceURL + unknown); err != nil {
+			t.Errorf("%s no longer accepts any query key: %v", RedactURL(serviceURL), err)
+		}
+	}
+}
+
+// TestSkipTLSVerifyDoesNotDisableVerification proves that a skiptlsverify=yes
+// in the URL of an HTTP service is accepted but changes nothing: TailState's
+// own HTTP client is used, and it never sends a message to a server whose
+// certificate it cannot verify.
+func TestSkipTLSVerifyDoesNotDisableVerification(t *testing.T) {
+	var requests atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	server.StartTLS()
+	defer server.Close()
+	host := strings.TrimPrefix(server.URL, "https://")
+	for _, serviceURL := range []string{
+		"generic://" + host + "/x?skiptlsverify=yes",
+		"gotify://" + host + "/Aabcdefghijklmn?skiptlsverify=yes",
+		"mattermost://" + host + "/token?skiptlsverify=yes",
+		"ntfy://" + host + "/topic?skiptlsverify=yes",
+	} {
+		if err := Validate(serviceURL); err != nil {
+			t.Fatalf("%s: %v", RedactURL(serviceURL), err)
+		}
+		if err := New().Send(context.Background(), serviceURL, "hello"); err == nil {
+			t.Errorf("%s was sent to a server with an untrusted certificate", RedactURL(serviceURL))
+		}
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("a server with an untrusted certificate received %d requests", got)
 	}
 }
 

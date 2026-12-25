@@ -162,6 +162,28 @@ func TestBackupNeverReplacesATargetCreatedDuringTheSnapshot(t *testing.T) {
 	}
 }
 
+// TestCanceledBackupPublishesNothing proves that an interrupt which arrives
+// while the finished snapshot is synced and hashed still ends the backup
+// before a file appears under the requested name.
+func TestCanceledBackupPublishesNothing(t *testing.T) {
+	path, box := backupTestStore(t)
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	t.Cleanup(func() { backupBeforeRename = nil })
+	backupBeforeRename = func(string) error { cancel(); return nil }
+	if _, err := Backup(ctx, path, box, filepath.Join(dir, "snapshot.db")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled backup err=%v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("canceled backup left %v", entries)
+	}
+}
+
 func TestVerifyBackupSnapshotRejectsForeignDatabases(t *testing.T) {
 	box, err := secret.NewBox(make([]byte, 32))
 	if err != nil {

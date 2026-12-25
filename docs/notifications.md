@@ -36,10 +36,12 @@ validation or delivery after an upgrade. In particular:
   and a Lark token must be a single path segment.
 - MQTT topics cannot contain `+`, `#`, or a null character. MQTT and SMTP
   ports must be between 1 and 65535.
-- Rocket.Chat, Zulip, Microsoft Teams, and Notifiarr reject unknown query
-  keys. Queries cannot contain malformed escapes or literal semicolons
-  (except in ntfy), a setting cannot appear under two spellings such as
-  `title` and `Title`, and URLs cannot end in a bare `#`.
+- Every service except `generic`, `logger`, and Google Chat (`googlechat`,
+  `hangouts`) rejects unknown query keys. Teams and Notifiarr ignored them
+  before TailState 0.20.5.
+- Queries cannot contain malformed escapes or literal semicolons (except in
+  ntfy), a setting cannot appear under two spellings such as `title` and
+  `Title`, and URLs cannot end in a bare `#`.
 - A Matrix send joins each configured room before posting, even when the
   destination specifies a room ID. The account must be able to join the room.
   A send without configured rooms fails if the account has joined none.
@@ -60,10 +62,17 @@ delivered at their next retry, at most 72 minutes later. Those that have
 waited for 24 hours are dead-lettered. TailState does not rewrite stored
 destination URLs.
 
-The check only parses the URL. After upgrading, also use **Test** for every
-enabled destination in Settings. For a self-hosted HTTPS endpoint, use
-a certificate trusted by TailState; `disabletls` selects an unencrypted
-connection and must not be used to solve certificate verification failures.
+The check only parses the URL. After upgrading, also use **Send test**
+for every enabled destination in Settings.
+
+For a self-hosted HTTPS endpoint, use a certificate trusted by TailState.
+`skiptlsverify` has no effect for a service with an HTTP API, such as `ntfy`,
+`gotify`, `mattermost`, `matrix`, or `generic`: the URL is accepted, but
+TailState sends with its own HTTP client, which always verifies the certificate.
+Only `mqtt`, `smtp`, and `xmpp` open their own connection and follow the option;
+leave it out there too, because anyone on the network path could then read the
+messages and the credentials. `disabletls` selects an unencrypted connection and
+must not be used to solve certificate verification failures.
 
 ## Message content and rendering
 

@@ -11,16 +11,22 @@ import (
 // TestTriggeredPollIsRetriedWithoutWaitingForTheInterval is the documented
 // promise that a partial or failed collector is retried after 30 seconds, also
 // when a webhook or the administrator started the poll. The scheduled polls are
-// an hour apart, so only the retry can explain an earlier request.
+// an hour apart, so only the retry can explain an earlier request. It must hold
+// however the request reaches the scheduler: while it is idle, while it runs
+// another poll, or only through the stored event, as after a restart.
 func TestTriggeredPollIsRetriedWithoutWaitingForTheInterval(t *testing.T) {
 	for _, test := range []struct {
 		name, path string
 		durable    bool
 		collectors []string
+		// send hands the request to the scheduler and waits for its poll.
+		send func(*virtualTailnet, *Engine, ReconcileRequest)
 	}{
-		{"partial result of a webhook poll", "device/d2/attributes", true, []string{"device_details"}},
-		{"failed manual poll", "tailnet/-/users", false, nil},
-		{"failed manual device poll", "tailnet/-/devices", false, nil},
+		{"partial result of a webhook poll", "device/d2/attributes", true, []string{"device_details"}, sendWhileIdle},
+		{"webhook during another poll", "device/d2/attributes", true, []string{"device_details"}, sendDuringPoll},
+		{"stored webhook event", "device/d2/attributes", true, []string{"device_details"}, sendNothing},
+		{"failed manual poll", "tailnet/-/users", false, nil, sendWhileIdle},
+		{"failed manual device poll", "tailnet/-/devices", false, nil, sendWhileIdle},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -40,8 +46,7 @@ func TestTriggeredPollIsRetriedWithoutWaitingForTheInterval(t *testing.T) {
 					}
 					request.TriggerID = trigger.ID
 				}
-				engine.Trigger(request)
-				synctest.Wait()
+				test.send(api, engine, request)
 				if got := len(api.seen(test.path)); got == before {
 					t.Fatal("the trigger started no poll")
 				}
@@ -62,6 +67,31 @@ func TestTriggeredPollIsRetriedWithoutWaitingForTheInterval(t *testing.T) {
 			})
 		})
 	}
+}
+
+func sendWhileIdle(_ *virtualTailnet, engine *Engine, request ReconcileRequest) {
+	engine.Trigger(request)
+	synctest.Wait()
+}
+
+// sendDuringPoll sends the request while a poll of another collector runs, so
+// it waits in the queue until that poll ends.
+func sendDuringPoll(api *virtualTailnet, engine *Engine, request ReconcileRequest) {
+	api.set(func(a *virtualTailnet) {
+		a.onServe = func(path string) {
+			if path == "tailnet/-/webhooks" {
+				engine.Trigger(request)
+			}
+		}
+	})
+	engine.Trigger(ReconcileRequest{Collectors: []string{"webhooks"}})
+	synctest.Wait()
+}
+
+// sendNothing leaves only the stored event, which the scheduler looks for at
+// this interval.
+func sendNothing(*virtualTailnet, *Engine, ReconcileRequest) {
+	wait(durableTriggerPollInterval)
 }
 
 // TestTriggersDoNotPostponeScheduledPolls sends a trigger for a failing

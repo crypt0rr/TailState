@@ -185,10 +185,11 @@ when a poll can produce a change.
   both sides for clock skew (and by the polling interval when a removal is
   confirmed, because removals are reported one poll after the resource
   disappeared; a removal held back by the mass-removal guard is searched from
-  the last successful poll before the guard engaged). The window is at most 24 hours,
-  at most 5,000 entries are read, and the lookup has a strict 10-second
-  budget: a slow or failing audit log delays a batch by at most that budget
-  and never fails it.
+  the last successful poll before the guard engaged). When partial polls left
+  the changed device out, the window starts at the last poll that did read it.
+  The window is at most 24 hours, at most 5,000 entries are read, and the
+  lookup has a strict 10-second budget: a slow or failing audit log delays a
+  batch by at most that budget and never fails it.
 - **Matching.** Entries are correlated with each change by target: devices by
   their node ID, users, auth keys, invites, and webhooks by ID, and the
   policy file, DNS, contacts, log streaming, posture integrations, and tailnet
@@ -206,7 +207,13 @@ when a poll can produce a change.
   at or before the time the change's collector was fetched wins, so an edit
   made while the rest of the poll was still running is not credited with it;
   an entry up to two minutes after the fetch (clock skew) is used only when
-  none before it matches. Failed attempts are ignored. Device share
+  none before it matches. An entry from more than two minutes before the last
+  read of a changed resource never matches, also when another resource widens
+  the window: that read already contained the edit. TailState keeps the last
+  read time of the devices that partial polls leave out until the next complete
+  poll. When that time is not known it uses the previous successful poll, so a
+  doubtful case shows "actor unknown" instead of a wrong name. Failed attempts
+  are ignored. Device share
   (`deviceInvites`) changes are matched to the audit log's Invite and Share
   entries (creating, accepting, updating, or deleting a node share or its
   invite), never to a NODE entry: an entry fits when it names one of the

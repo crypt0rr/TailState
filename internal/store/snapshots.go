@@ -92,7 +92,7 @@ func (s *Store) ApplyBatchWithOptions(ctx context.Context, generation int64, res
 	}
 	// Attribution needs the network, so it happens before the single writer
 	// is taken and only within its budget.
-	lookup, window := s.lookupAttribution(ctx, generation, results, canonical, options, time.Now().UTC())
+	lookup, bounds := s.lookupAttribution(ctx, generation, results, canonical, options, time.Now().UTC())
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ChangeBatchResult{}, err
@@ -126,7 +126,7 @@ func (s *Store) ApplyBatchWithOptions(ctx context.Context, generation int64, res
 			return ChangeBatchResult{}, err
 		}
 	}
-	result, err := s.recordChangeBatch(apply, results, digest, lookup, window, triggerIDs)
+	result, err := s.recordChangeBatch(apply, results, digest, lookup, bounds, triggerIDs)
 	if err != nil {
 		return ChangeBatchResult{}, err
 	}
@@ -296,6 +296,14 @@ func (a *batchApply) collector(result model.Collected, canonical []canonicalReso
 		return err
 	}
 	fetched := formatTimestamp(a.fetched[result.Collector])
+	if result.Partial {
+		err = a.recordUnread(result.Collector, seen, fetched)
+	} else {
+		err = a.clearUnread(result.Collector)
+	}
+	if err != nil {
+		return err
+	}
 	if !guarded {
 		pending := false
 		if !result.Partial && missingCount > 0 {
@@ -597,7 +605,7 @@ func (a *batchApply) recordCollectorSuccess(collector, fetched string) error {
 // trigger links and events, queues the digest, and appends the evidence
 // ledger entry. A poll without changes stores nothing and returns the batch
 // metadata only.
-func (s *Store) recordChangeBatch(a *batchApply, results []model.Collected, digest notify.DigestFunc, lookup AttributionResult, window AttributionWindow, triggerIDs []int64) (ChangeBatchResult, error) {
+func (s *Store) recordChangeBatch(a *batchApply, results []model.Collected, digest notify.DigestFunc, lookup AttributionResult, bounds attributionBounds, triggerIDs []int64) (ChangeBatchResult, error) {
 	ctx, tx, generation := a.ctx, a.tx, a.generation
 	// Schema-change detection compares a field transition with the number of
 	// resources each collector returned in this poll.
@@ -655,7 +663,7 @@ func (s *Store) recordChangeBatch(a *batchApply, results []model.Collected, dige
 		if err != nil {
 			return ChangeBatchResult{}, err
 		}
-		attribution := attributeChange(entry, lookup, window, observed, related...)
+		attribution := attributeChange(entry, lookup, bounds, observed, related...)
 		if attribution != nil {
 			result.Attributed++
 			result.Changes[index].Attribution = attribution

@@ -50,12 +50,55 @@ type LedgerCheckpoint struct {
 	Signature string
 }
 
+// EvidenceCheckpointState names how far a ledger checkpoint got.
+type EvidenceCheckpointState string
+
+const (
+	// EvidenceCheckpointPending: the notification is queued or in flight, so
+	// the checkpoint is not delivered yet.
+	EvidenceCheckpointPending EvidenceCheckpointState = "pending"
+	// EvidenceCheckpointDelivered: the destination accepted the notification.
+	EvidenceCheckpointDelivered EvidenceCheckpointState = "delivered"
+	// EvidenceCheckpointFailed: the notification was dead-lettered.
+	EvidenceCheckpointFailed EvidenceCheckpointState = "failed"
+	// EvidenceCheckpointUnknown: the outcome is not recorded, because
+	// retention removed the notification or an earlier release sent it.
+	EvidenceCheckpointUnknown EvidenceCheckpointState = "unknown"
+)
+
 // ledgerCheckpointState is the most recent checkpoint enqueued by this
 // instance. Sequence zero means none has been sent.
 type ledgerCheckpointState struct {
 	Sequence int64  `json:"sequence"`
 	Head     string `json:"head"`
 	SentAt   string `json:"sent_at"`
+	// DestinationID and OutboxID name the notification that carried the
+	// checkpoint. Both are zero in a state written by a release before
+	// v0.21.0, whose outcome is therefore unknown. Older releases ignore them.
+	DestinationID int64 `json:"destination_id,omitempty"`
+	OutboxID      int64 `json:"outbox_id,omitempty"`
+}
+
+// delivery reports what happened to the notification that carried the last
+// checkpoint.
+func (state ledgerCheckpointState) delivery(ctx context.Context, db rowQueryer) (EvidenceCheckpointState, error) {
+	if state.OutboxID == 0 {
+		return EvidenceCheckpointUnknown, nil
+	}
+	var status string
+	err := db.QueryRowContext(ctx, "SELECT status FROM outbox WHERE id=?", state.OutboxID).Scan(&status)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return EvidenceCheckpointUnknown, nil
+	case err != nil:
+		return "", fmt.Errorf("read evidence checkpoint delivery: %w", err)
+	case status == "delivered":
+		return EvidenceCheckpointDelivered, nil
+	case status == "dead":
+		return EvidenceCheckpointFailed, nil
+	default:
+		return EvidenceCheckpointPending, nil
+	}
 }
 
 // EvidenceCheckpointStatus describes the checkpoint configuration for
@@ -69,6 +112,9 @@ type EvidenceCheckpointStatus struct {
 	LastSequence int64
 	LastHead     string
 	LastSentAt   time.Time
+	// LastDelivery is the delivery outcome of the last checkpoint. It is empty
+	// when none has been sent.
+	LastDelivery EvidenceCheckpointState
 	// Destinations lists the active destinations, oldest first. Service URLs
 	// are not included in the status output.
 	Destinations []NotificationDestination
@@ -117,8 +163,9 @@ func NormalizeLedgerHead(value string) (string, error) {
 }
 
 // SetEvidenceCheckpointDestination chooses the enabled notification destination
-// that receives signed ledger checkpoints. The schedule is not reset, so a
-// change of destination takes effect with the next checkpoint.
+// that receives signed ledger checkpoints. The schedule is not reset, so the
+// new destination receives the current head once the interval since the last
+// checkpoint has passed.
 func (s *Store) SetEvidenceCheckpointDestination(ctx context.Context, destinationID int64) error {
 	if destinationID <= 0 {
 		return errors.New("notification destination ID must be positive")
@@ -206,6 +253,12 @@ func (s *Store) EvidenceCheckpointStatus(ctx context.Context) (EvidenceCheckpoin
 			return EvidenceCheckpointStatus{}, err
 		}
 	}
+	if state.Sequence > 0 {
+		status.LastDelivery, err = state.delivery(ctx, s.readDB())
+		if err != nil {
+			return EvidenceCheckpointStatus{}, err
+		}
+	}
 	status.Destinations, err = s.ListDestinations(ctx)
 	if err != nil {
 		return EvidenceCheckpointStatus{}, err
@@ -214,11 +267,13 @@ func (s *Store) EvidenceCheckpointStatus(ctx context.Context) (EvidenceCheckpoin
 }
 
 // EnqueueLedgerCheckpointIfDue enqueues one signed checkpoint of the newest
-// ledger entry to the chosen destination. It is due when the ledger has
-// advanced past the last checkpoint and at least interval has passed since
-// that checkpoint was enqueued. The checkpoint row and the updated schedule
-// are written in one transaction, so a restart cannot send the same sequence
-// twice. The function reports whether it enqueued a checkpoint.
+// ledger entry to the chosen destination. It is due when at least interval has
+// passed since the last checkpoint was enqueued and the ledger has advanced
+// past it. On an idle ledger the same sequence is sent again only when its
+// notification was dead-lettered or another destination was chosen since. The
+// checkpoint row and the updated schedule are written in one transaction, so a
+// restart cannot send a checkpoint twice. The function reports whether it
+// enqueued a checkpoint.
 //
 // Before the schedule is compared, the entry at the last checkpoint's sequence
 // must still carry the checkpointed head; a missing or changed entry is an
@@ -273,7 +328,10 @@ func (s *Store) EnqueueLedgerCheckpointIfDue(ctx context.Context, now time.Time,
 		return false, err
 	}
 	if sequence <= state.Sequence {
-		return false, nil
+		again, err := state.sendAgain(ctx, tx, destinationID)
+		if err != nil || !again {
+			return false, err
+		}
 	}
 	if state.SentAt != "" {
 		sentAt, parseErr := time.Parse(time.RFC3339Nano, state.SentAt)
@@ -304,10 +362,15 @@ func (s *Store) EnqueueLedgerCheckpointIfDue(ctx context.Context, now time.Time,
 	// The row names one destination and carries no batch, so it is a system
 	// notification: it bypasses routing and mute rules, and it is delivered
 	// independently of every other destination.
-	if _, err := tx.ExecContext(ctx, "INSERT INTO outbox(batch_id,destination_id,payload,payload_format,status,next_attempt,first_attempt,created_at) VALUES(NULL,?,?,?,'pending',?,?,?)", destinationID, payload, payloadFormat, stamp, stamp, stamp); err != nil {
+	result, err := tx.ExecContext(ctx, "INSERT INTO outbox(batch_id,destination_id,payload,payload_format,status,next_attempt,first_attempt,created_at) VALUES(NULL,?,?,?,'pending',?,?,?)", destinationID, payload, payloadFormat, stamp, stamp, stamp)
+	if err != nil {
 		return false, fmt.Errorf("enqueue evidence checkpoint: %w", err)
 	}
-	encoded, err := json.Marshal(ledgerCheckpointState{Sequence: sequence, Head: head, SentAt: stamp})
+	outboxID, err := result.LastInsertId()
+	if err != nil {
+		return false, err
+	}
+	encoded, err := json.Marshal(ledgerCheckpointState{Sequence: sequence, Head: head, SentAt: stamp, DestinationID: destinationID, OutboxID: outboxID})
 	if err != nil {
 		return false, err
 	}
@@ -318,6 +381,18 @@ func (s *Store) EnqueueLedgerCheckpointIfDue(ctx context.Context, now time.Time,
 		return false, err
 	}
 	return true, nil
+}
+
+// sendAgain reports whether the last checkpoint must be sent again although the
+// ledger has not advanced: its notification was dead-lettered, or the operator
+// has chosen another destination since, which it was not sent to. An unknown
+// outcome is not a reason to resend, because the checkpoint may have arrived.
+func (state ledgerCheckpointState) sendAgain(ctx context.Context, db rowQueryer, destinationID int64) (bool, error) {
+	if state.DestinationID != 0 && state.DestinationID != destinationID {
+		return true, nil
+	}
+	delivery, err := state.delivery(ctx, db)
+	return delivery == EvidenceCheckpointFailed, err
 }
 
 // readLedgerCheckpointState returns the stored schedule, or the zero state

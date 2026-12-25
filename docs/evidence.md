@@ -36,7 +36,11 @@ tailstate evidence checkpoint -clear          # turn checkpoints off
 
 The command changes only the checkpoint settings, so it works while TailState runs. Like `admin reset`, a change takes the maintenance lock shared and refuses with an error while `admin compact` is replacing the database, so a change is never lost to the file replacement. Destinations are chosen by ID because their names need not be unique; the status output lists the IDs and never prints service URLs.
 
-While the ledger advances, TailState checks every 15 minutes and sends at most one checkpoint every six hours. A checkpoint is sent only when the ledger has moved past the last one, so an idle ledger sends nothing and the same sequence is never sent twice. It is a system notification for the chosen destination only: routing and mute rules do not apply, and delivery is at-least-once like every other notification. The message shows the sequence, the ledger head (the lowercase hexadecimal SHA-256 entry hash), the recorded time in whole seconds (UTC), the signing key ID, and the Ed25519 signature. The signature covers this text, one value per line with no trailing newline:
+TailState checks every 15 minutes and sends at most one checkpoint every six hours. A checkpoint is sent when the ledger has moved past the last one, so an idle ledger sends nothing and a delivered sequence is not sent twice. There are two exceptions. The last checkpoint is sent again, with a new recorded time and signature, when its notification was dead-lettered, and when you have chosen another destination since it was sent. Both wait until six hours have passed since the last checkpoint. A checkpoint that is still queued, or whose outcome is unknown, is not repeated. The dead letter itself stays listed until you retry it or retention removes it.
+
+`tailstate evidence checkpoint` shows the delivery of the last checkpoint: `pending` (queued or being sent), `delivered`, `failed` (dead-lettered), or `unknown` (its notification is no longer stored, or a release before v0.21.0 sent it).
+
+A checkpoint is a system notification for the chosen destination only: routing and mute rules do not apply, and delivery is at-least-once like every other notification. The message shows the sequence, the ledger head (the lowercase hexadecimal SHA-256 entry hash), the recorded time in whole seconds (UTC), the signing key ID, and the Ed25519 signature. The signature covers this text, one value per line with no trailing newline:
 
 ```text
 tailstate-ledger-checkpoint-v1

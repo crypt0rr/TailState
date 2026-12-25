@@ -709,6 +709,7 @@ func printEvidenceCheckpointStatus(w io.Writer, status store.EvidenceCheckpointS
 	fmt.Fprintf(w, "Ledger checkpoints: %s\n", chosen)
 	if status.LastSequence > 0 {
 		fmt.Fprintf(w, "Last checkpoint: sequence %d, head %s, recorded %s\n", status.LastSequence, status.LastHead, status.LastSentAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(w, "Last checkpoint delivery: %s\n", checkpointDeliveryText(status.LastDelivery))
 	} else {
 		fmt.Fprintln(w, "Last checkpoint: none")
 	}
@@ -723,6 +724,20 @@ func printEvidenceCheckpointStatus(w io.Writer, status store.EvidenceCheckpointS
 			marker = " (receives checkpoints)"
 		}
 		fmt.Fprintf(w, "  %d %q %s%s\n", destination.ID, destination.Name, enabledWord(destination.Enabled), marker)
+	}
+}
+
+// checkpointDeliveryText describes the delivery outcome of the last checkpoint.
+func checkpointDeliveryText(delivery store.EvidenceCheckpointState) string {
+	switch delivery {
+	case store.EvidenceCheckpointPending:
+		return "pending (queued, not delivered yet)"
+	case store.EvidenceCheckpointFailed:
+		return "failed (its notification was dead-lettered)"
+	case store.EvidenceCheckpointUnknown:
+		return "unknown (its notification is no longer stored, or an earlier release sent it)"
+	default:
+		return string(delivery)
 	}
 }
 

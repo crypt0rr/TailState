@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strconv"
@@ -146,5 +147,29 @@ func TestEvidenceCheckpointCommandChoosesAndClearsDestination(t *testing.T) {
 	out, err = captureStdout(t, func() error { return evidenceCheckpoint(nil) })
 	if err != nil || !strings.Contains(out, "Ledger checkpoints: off") {
 		t.Fatalf("cleared status out=%q err=%v", out, err)
+	}
+}
+
+// TestEvidenceCheckpointStatusShowsDelivery checks that the status output says
+// what happened to the last checkpoint, so a checkpoint that was only queued or
+// has failed is not mistaken for one that arrived.
+func TestEvidenceCheckpointStatusShowsDelivery(t *testing.T) {
+	sent := time.Date(2026, 10, 23, 0, 0, 0, 0, time.UTC)
+	for delivery, want := range map[store.EvidenceCheckpointState]string{
+		store.EvidenceCheckpointPending:   "Last checkpoint delivery: pending",
+		store.EvidenceCheckpointDelivered: "Last checkpoint delivery: delivered\n",
+		store.EvidenceCheckpointFailed:    "Last checkpoint delivery: failed",
+		store.EvidenceCheckpointUnknown:   "Last checkpoint delivery: unknown",
+	} {
+		var out bytes.Buffer
+		printEvidenceCheckpointStatus(&out, store.EvidenceCheckpointStatus{DestinationID: 1, LastSequence: 3, LastHead: "abc", LastSentAt: sent, LastDelivery: delivery})
+		if !strings.Contains(out.String(), "Last checkpoint: sequence 3, head abc, recorded 2026-10-23T00:00:00Z\n") || !strings.Contains(out.String(), want) {
+			t.Fatalf("%s status=%q, want %q", delivery, out.String(), want)
+		}
+	}
+	var out bytes.Buffer
+	printEvidenceCheckpointStatus(&out, store.EvidenceCheckpointStatus{DestinationID: 1})
+	if !strings.Contains(out.String(), "Last checkpoint: none\n") || strings.Contains(out.String(), "delivery") {
+		t.Fatalf("status without a checkpoint=%q", out.String())
 	}
 }

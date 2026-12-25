@@ -12,13 +12,14 @@ import (
 )
 
 var (
-	// ledgerCheckpointInterval is the least time between two checkpoints. A
-	// checkpoint is sent only when the ledger has advanced past the last one,
-	// so an idle ledger sends nothing.
+	// ledgerCheckpointInterval is the least time between two checkpoints,
+	// including one that is sent again after a failed delivery or to a newly
+	// chosen destination.
 	ledgerCheckpointInterval = 6 * time.Hour
 	// ledgerCheckpointCheckInterval is how often the worker looks for a due
-	// checkpoint. It is shorter than the interval so a newly chosen destination
-	// gets its first checkpoint promptly.
+	// checkpoint. It is shorter than the interval so a due checkpoint is sent
+	// promptly: the first one after checkpoints are turned on, or the next one
+	// after the interval has passed.
 	ledgerCheckpointCheckInterval = 15 * time.Minute
 )
 

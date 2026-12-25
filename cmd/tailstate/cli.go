@@ -182,12 +182,13 @@ that sequence must carry the given hash; -expect-head requires -min-sequence.
 `,
 	"evidence checkpoint": `Usage: tailstate evidence checkpoint [-destination-id N | -clear]
 
-With no option, show the checkpoint destination, the last checkpoint, and the
-notification destinations with their IDs. -destination-id chooses the enabled
-destination that receives a signed checkpoint of the ledger head, at most one
-every six hours and only while the ledger advances; -clear turns checkpoints
-off. Runs while the service does, refuses while admin compact replaces the
-database, and never creates or migrates a database.
+With no option, show the checkpoint destination, the last checkpoint and its
+delivery, and the notification destinations with their IDs. -destination-id
+chooses the enabled destination that receives a signed checkpoint of the ledger
+head, at most one every six hours. A checkpoint is sent when the ledger has
+advanced, and again when its delivery failed or another destination was chosen.
+-clear turns checkpoints off. Runs while the service does, refuses while admin
+compact replaces the database, and never creates or migrates a database.
 `,
 	"evidence public-key": `Usage: tailstate evidence public-key
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -294,5 +295,189 @@ func TestEvidenceAuditRejectsMalformedCheckpointOptions(t *testing.T) {
 	normalized, err := NormalizeLedgerHead(fmt.Sprintf("  %s \n", strings.ToUpper(head)))
 	if err != nil || normalized != head {
 		t.Fatalf("normalized head=%q err=%v", normalized, err)
+	}
+}
+
+// checkpointAt runs the scheduler at now with the production interval and
+// reports whether it enqueued a checkpoint.
+func checkpointAt(t *testing.T, st *Store, now time.Time) bool {
+	t.Helper()
+	sent, err := st.EnqueueLedgerCheckpointIfDue(context.Background(), now, 6*time.Hour, checkpointMessage)
+	if err != nil {
+		t.Fatalf("checkpoint at %s: %v", now, err)
+	}
+	return sent
+}
+
+// finishCheckpoint gives the newest checkpoint notification the outcome the
+// delivery worker would record.
+func finishCheckpoint(t *testing.T, st *Store, status string, at time.Time) {
+	t.Helper()
+	delivered := any(nil)
+	if status == "delivered" {
+		delivered = formatTimestamp(at)
+	}
+	result, err := st.db.Exec("UPDATE outbox SET status=?,delivered_at=? WHERE id=(SELECT MAX(id) FROM outbox WHERE batch_id IS NULL)", status, delivered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, _ := result.RowsAffected(); changed != 1 {
+		t.Fatalf("checkpoint notifications updated=%d, want 1", changed)
+	}
+}
+
+// removeCheckpointRows deletes the finished checkpoint notifications, as
+// retention does.
+func removeCheckpointRows(t *testing.T, st *Store) {
+	t.Helper()
+	if _, err := st.db.Exec("DELETE FROM outbox WHERE batch_id IS NULL"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkpointStatus(t *testing.T, st *Store) EvidenceCheckpointStatus {
+	t.Helper()
+	status, err := st.EvidenceCheckpointStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return status
+}
+
+// TestLedgerCheckpointSentAgainOnlyAfterDeadLetter checks on an idle ledger
+// that a dead-lettered checkpoint is queued again at the next interval, at most
+// once per interval, while a checkpoint that was delivered, is still queued, or
+// whose outcome is no longer known is never repeated.
+func TestLedgerCheckpointSentAgainOnlyAfterDeadLetter(t *testing.T) {
+	start := time.Date(2026, 10, 23, 0, 0, 0, 0, time.UTC)
+	const interval = 6 * time.Hour
+	for _, test := range []struct {
+		name   string
+		finish func(*testing.T, *Store)
+		want   EvidenceCheckpointState
+		again  bool
+	}{
+		{"dead", func(t *testing.T, st *Store) { finishCheckpoint(t, st, "dead", start) }, EvidenceCheckpointFailed, true},
+		{"delivered", func(t *testing.T, st *Store) { finishCheckpoint(t, st, "delivered", start) }, EvidenceCheckpointDelivered, false},
+		{"pending", func(*testing.T, *Store) {}, EvidenceCheckpointPending, false},
+		{"processing", func(t *testing.T, st *Store) { finishCheckpoint(t, st, "processing", start) }, EvidenceCheckpointPending, false},
+		{"removed by retention", removeCheckpointRows, EvidenceCheckpointUnknown, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st, _, destinationID := checkpointFixture(t)
+			first := enqueueCheckpoint(t, st, start, interval)
+			test.finish(t, st)
+			if got := checkpointStatus(t, st).LastDelivery; got != test.want {
+				t.Fatalf("delivery=%q, want %q", got, test.want)
+			}
+			if checkpointAt(t, st, start.Add(interval-time.Second)) {
+				t.Fatal("checkpoint sent again before the interval passed")
+			}
+			if !test.again {
+				for _, offset := range []time.Duration{interval, 30 * 24 * time.Hour} {
+					if checkpointAt(t, st, start.Add(offset)) {
+						t.Fatalf("checkpoint sent again %s later", offset)
+					}
+				}
+				return
+			}
+			again := enqueueCheckpoint(t, st, start.Add(interval), interval)
+			if again.Sequence != first.Sequence || again.Head != first.Head || !again.RecordedAt.After(first.RecordedAt) {
+				t.Fatalf("second checkpoint %+v does not restate %+v", again, first)
+			}
+			// A destination that keeps failing gets one checkpoint per interval.
+			finishCheckpoint(t, st, "dead", start)
+			if checkpointAt(t, st, start.Add(interval+15*time.Minute)) {
+				t.Fatal("failing checkpoint sent twice in one interval")
+			}
+			if !checkpointAt(t, st, start.Add(2*interval)) {
+				t.Fatal("failing checkpoint not sent at the next interval")
+			}
+			finishCheckpoint(t, st, "delivered", start.Add(2*interval))
+			if checkpointAt(t, st, start.Add(10*interval)) {
+				t.Fatal("checkpoint sent again after it was delivered")
+			}
+			if got := checkpointRows(t, st, destinationID); got != 3 {
+				t.Fatalf("checkpoint notifications=%d, want 3", got)
+			}
+		})
+	}
+}
+
+// TestLedgerCheckpointFollowsChangedDestination checks that a newly chosen
+// destination receives the current head although the ledger is idle and the
+// previous destination already has it, but not before the interval has passed.
+func TestLedgerCheckpointFollowsChangedDestination(t *testing.T) {
+	st, ctx, firstID := checkpointFixture(t)
+	start := time.Date(2026, 10, 23, 0, 0, 0, 0, time.UTC)
+	const interval = 6 * time.Hour
+	first := enqueueCheckpoint(t, st, start, interval)
+	finishCheckpoint(t, st, "delivered", start)
+	secondID, err := st.SaveDestination(ctx, NotificationDestination{Name: "Second", ServiceURL: "mattermost://TailState@example.invalid/second", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetEvidenceCheckpointDestination(ctx, secondID); err != nil {
+		t.Fatal(err)
+	}
+	if checkpointAt(t, st, start.Add(interval-time.Second)) {
+		t.Fatal("changed destination received a checkpoint before the interval passed")
+	}
+	again := enqueueCheckpoint(t, st, start.Add(interval), interval)
+	if again.Sequence != first.Sequence || checkpointRows(t, st, secondID) != 1 || checkpointRows(t, st, firstID) != 1 {
+		t.Fatalf("checkpoint sequence=%d rows first=%d second=%d", again.Sequence, checkpointRows(t, st, firstID), checkpointRows(t, st, secondID))
+	}
+	finishCheckpoint(t, st, "delivered", start.Add(interval))
+	if checkpointAt(t, st, start.Add(3*interval)) {
+		t.Fatal("changed destination received the same sequence twice")
+	}
+}
+
+// TestLedgerCheckpointStateIsSharedWithEarlierReleases covers an upgrade from
+// v0.20 and an image rollback to it. A state without the notification fields
+// has an unknown outcome and never causes a resend, not even when that
+// notification is dead or the destination changes; the first new ledger entry
+// is sent as before. The state written now still has every field v0.20 reads.
+func TestLedgerCheckpointStateIsSharedWithEarlierReleases(t *testing.T) {
+	st, ctx, _ := checkpointFixture(t)
+	start := time.Date(2026, 10, 23, 0, 0, 0, 0, time.UTC)
+	first := enqueueCheckpoint(t, st, start, 6*time.Hour)
+	finishCheckpoint(t, st, "dead", start)
+	earlier := fmt.Sprintf(`{"sequence":%d,"head":%q,"sent_at":%q}`, first.Sequence, first.Head, formatTimestamp(start))
+	if _, err := st.db.Exec("UPDATE meta SET value=? WHERE key=?", earlier, evidenceCheckpointStateMeta); err != nil {
+		t.Fatal(err)
+	}
+	otherID, err := st.SaveDestination(ctx, NotificationDestination{Name: "Other", ServiceURL: "mattermost://TailState@example.invalid/other", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func() error{
+		func() error { return nil },
+		func() error { return st.SetEvidenceCheckpointDestination(ctx, otherID) },
+	} {
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		if checkpointAt(t, st, start.Add(72*time.Hour)) {
+			t.Fatal("state of an earlier release caused a resend")
+		}
+	}
+	status := checkpointStatus(t, st)
+	if status.LastSequence != first.Sequence || status.LastHead != first.Head || !status.LastSentAt.Equal(start) || status.LastDelivery != EvidenceCheckpointUnknown {
+		t.Fatalf("status of an earlier release's state=%+v", status)
+	}
+	advanceLedger(t, st, "after-upgrade")
+	next := enqueueCheckpoint(t, st, start.Add(96*time.Hour), 6*time.Hour)
+	var raw string
+	if err := st.db.QueryRow("SELECT value FROM meta WHERE key=?", evidenceCheckpointStateMeta).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var rolledBack struct {
+		Sequence int64  `json:"sequence"`
+		Head     string `json:"head"`
+		SentAt   string `json:"sent_at"`
+	}
+	if err := json.Unmarshal([]byte(raw), &rolledBack); err != nil || rolledBack.Sequence != next.Sequence || rolledBack.Head != next.Head || rolledBack.SentAt != formatTimestamp(start.Add(96*time.Hour)) {
+		t.Fatalf("state for an earlier release=%+v raw=%s err=%v", rolledBack, raw, err)
 	}
 }

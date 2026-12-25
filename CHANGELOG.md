@@ -16,6 +16,15 @@ rollback requires restoring the backup taken before the upgrade. See
 ### Changed
 - Update Shoutrrr to v0.25.1. Matrix sends join each configured room before posting, and Teams workflow URLs must include a signature. Re-test affected destinations after upgrading (#369).
 
+### Security
+- Build with Go 1.27.5 to include the standard-library fixes for HTTP, multipart, and JSON handling ([GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037), [GO-2026-7038](https://pkg.go.dev/vuln/GO-2026-7038), [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039), [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049), [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051), [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052), #361).
+- Update `golang.org/x/net` to v0.65.0, which includes its fixes for GO-2026-7051 and GO-2026-7052, and `golang.org/x/crypto` to v0.62.0 (#361).
+
+### Maintenance
+- Update SQLite to v1.63.0 without changing the database schema (#378).
+- Refresh the pinned builder, base, and proxy image digests (#362).
+- Update the SBOM and image scan actions (#376, #377).
+
 ## [0.20.4] - 2026-11-28
 
 - **Schema:** 17 (unchanged)

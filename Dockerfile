@@ -4,7 +4,7 @@
 # The builder runs on the build host's native platform and cross-compiles the
 # pure-Go binary for each target, so multi-architecture builds do not compile
 # under QEMU emulation.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS builder
 ARG VERSION=dev
 ARG TARGETOS
 ARG TARGETARCH
@@ -30,7 +30,7 @@ RUN mkdir -p /data \
 
 FROM scratch
 ARG VERSION=dev
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 ARG BUILD_COMMIT=unknown
 ARG TARGETOS
 ARG TARGETARCH

@@ -156,11 +156,14 @@ func FuzzRenderFlavours(f *testing.F) {
 	f.Add("Batch", "", SpanLink, "History", "https://tailstate.example/history?batch=42")
 	f.Add("", "", SpanCode, "`code` and ~~strike~~", "")
 	f.Add("Title", "", SpanLink, "label", "https://evil.example/\nInjected")
+	// Two invalid fragments that only form a valid character when joined.
+	f.Add("\xd0", "\xb6", "0", "0", "0")
 	f.Fuzz(func(t *testing.T, title, scope, style, text, url string) {
 		message := Message{Title: title, Scope: scope, Lines: []Line{
 			{Kind: LineItem, Spans: []Span{{Style: style, Text: text, URL: url}, txt(" trailing text")}},
 		}}
-		valid := utf8.ValidString(title + scope + text + url)
+		// Each value is rendered on its own, so each must be valid on its own.
+		valid := utf8.ValidString(title) && utf8.ValidString(scope) && utf8.ValidString(text) && utf8.ValidString(url)
 		for _, format := range Formats {
 			rendered := Render(message, format)
 			if valid && !utf8.ValidString(rendered) {

@@ -106,8 +106,9 @@ groups:
           summary: "TailState readiness is degraded"
           description: >-
             A supported collector is failing, returning partial data, or
-            awaiting a new baseline. Changes it covers may be detected late.
-            The status page and /readyz show the per-collector reason.
+            awaiting a new baseline, or poll results cannot be stored. Changes
+            may be detected late. The status page and /readyz show the
+            per-collector reason.
           runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/operations.md#health-and-readiness
 
       - alert: TailStateCollectorFailing
@@ -123,7 +124,8 @@ groups:
             The collector keeps its last snapshots and retries with backoff,
             but changes in its area are not detected until it recovers. Common
             causes are a revoked OAuth credential, rate limiting, or an
-            upstream outage.
+            upstream outage. If TailStatePollResultsNotStored fires as well,
+            check the database first.
           runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/monitoring.md#change-detection
 
       - alert: TailStateCollectorPollOverdue

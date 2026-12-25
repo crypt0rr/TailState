@@ -280,11 +280,11 @@ verifies the HMAC signature and timestamp, rejects oversized or replayed
 requests, and stores only a body hash and event metadata before acknowledging
 the delivery. A durable worker leases queued triggers, polls the affected
 collectors, and retries a trigger for up to 24 hours across restarts when one of
-its collectors fails outright. A trigger is complete once each collector it
-requested has answered, including with a partial result that was applied. It
-therefore means that TailState looked again, not that the data is complete;
-scheduled polling is the safety net that refreshes whatever a partial result
-left out. Unknown event types trigger a complete reconciliation. The normal
+its collectors fails outright or the results cannot be stored. A trigger is
+complete once each collector it requested has answered and the results are
+stored, including a partial result. It therefore means that TailState looked
+again, not that the data is complete; scheduled polling is the safety net that
+refreshes whatever a partial result left out. Unknown event types trigger a complete reconciliation. The normal
 TailState poll interval remains the fallback if the endpoint is unavailable;
 accepted webhook triggers are never lost between the HTTP response and
 reconciliation.

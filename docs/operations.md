@@ -415,7 +415,9 @@ While this lasts:
   [Prometheus alerts](metrics.md#alerting) uses the counter.
 - TailState tries again every 30 seconds. If the time of the next poll cannot be
   stored either, it is kept in memory, so a full volume does not cause a poll
-  every second. A new webhook event and **Reconcile now** still poll at once.
+  every second. A new webhook event and **Reconcile now** still poll at once,
+  but when every write fails a webhook event cannot be queued either, so its
+  delivery is answered with an error.
 - If Tailscale does not answer either, the failed poll cannot be stored and
   counts in the same way.
 - If the database still accepts small writes, the failure is also stored for

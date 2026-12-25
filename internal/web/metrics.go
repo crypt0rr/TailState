@@ -73,7 +73,7 @@ func (s *Server) writeMetrics(b *bytes.Buffer, status store.Status, storage stor
 	// One reading time for every queue age, so the ages in a scrape agree.
 	now := time.Now()
 	metricValue(b, "tailstate_ready", "gauge", "Whether setup and baseline are complete.", boolMetric(status.Configured && status.BaselineReady))
-	metricValue(b, "tailstate_baseline_degraded", "gauge", "Whether the baseline is ready but one or more collectors are degraded.", boolMetric(status.BaselineDegraded))
+	metricValue(b, "tailstate_baseline_degraded", "gauge", "Whether the baseline is ready but one or more collectors are degraded or poll results are not stored.", boolMetric(status.BaselineDegraded))
 	dueErrors, applyFailures := uint64(0), uint64(0)
 	if s.engine != nil {
 		dueErrors, applyFailures = s.engine.CollectorDueErrors(), s.engine.PollApplyFailures()

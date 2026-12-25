@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/crypt0rr/tailstate/internal/model"
@@ -159,8 +160,9 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 	// the threshold queued, before the batch is applied: the notified flag and
 	// its notice commit together, and a shutdown during the batch cannot drop it.
 	messages := e.notificationContext(settings)
+	var failuresErr error
 	if len(failures) > 0 {
-		e.recordCollectorFailures(ctx, settings.Generation, failures, messages)
+		failuresErr = e.recordCollectorFailures(ctx, settings.Generation, failures, messages)
 	}
 	if outcome.interrupted {
 		// Collectors that answered before the shutdown are not applied. Their
@@ -177,6 +179,13 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 	options := e.batchOptions(ctx, client, settings, polled)
 	options.Messages = messages
 	batch, err := e.store.ApplyBatchWithOptions(ctx, settings.Generation, results, messages.Digest, options, triggerIDs...)
+	answered := slices.ContainsFunc(results, func(result model.Collected) bool { return result.Error == nil })
+	if err == nil && batch.Generation != 0 && failuresErr != nil && !answered {
+		// No collector answered, so the batch had nothing to write and says
+		// nothing about the database. The failures are all this poll found, and
+		// the database refused them.
+		err = failuresErr
+	}
 	if err != nil {
 		for _, collector := range polled {
 			outcome.collectors[collector] = false
@@ -255,11 +264,14 @@ const healthBookkeepingTimeout = 5 * time.Second
 
 // recordCollectorFailures stores a poll's failed collectors and queues the
 // notices of those that cross the failure threshold, in one transaction. A
-// failed write is logged and the poll continues, as for its other writes.
-func (e *Engine) recordCollectorFailures(ctx context.Context, generation int64, failures []store.CollectorFailure, messages notify.Context) {
+// failed write is logged and returned, and the poll continues, as for its other
+// writes.
+func (e *Engine) recordCollectorFailures(ctx context.Context, generation int64, failures []store.CollectorFailure, messages notify.Context) error {
 	bookkeepingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), healthBookkeepingTimeout)
 	defer cancel()
-	if err := e.store.RecordCollectorHealth(bookkeepingCtx, generation, failures, messages); err != nil {
+	err := e.store.RecordCollectorHealth(bookkeepingCtx, generation, failures, messages)
+	if err != nil {
 		slog.Error("record collector failures", "collectors", len(failures), "error", err)
 	}
+	return err
 }

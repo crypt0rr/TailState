@@ -56,7 +56,7 @@ type unstoredState struct {
 	deadlines map[string]heldDeadline
 }
 
-// failed records a batch that was not stored.
+// failed records a poll that was not stored.
 func (u *unstoredState) failed(results []model.Collected, reason string, now time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -75,7 +75,7 @@ func (u *unstoredState) failed(results []model.Collected, reason string, now tim
 	}
 }
 
-// stored clears the collectors of a batch that was stored.
+// stored clears the collectors of a poll that was stored.
 func (u *unstoredState) stored(collectors []string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -151,7 +151,8 @@ func (e *Engine) AddUnstoredResults(status *store.Status) {
 			collector.LastError = store.UnstoredResultsError
 		}
 		if held, found := e.unstored.deadlines[collector.Name]; found {
-			collector.NextPoll = &held.at
+			next := held.at.UTC()
+			collector.NextPoll = &next
 		}
 	}
 	// Before the first baseline the status is "not ready", which is worse than

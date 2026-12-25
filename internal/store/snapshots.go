@@ -868,7 +868,8 @@ type CollectorFailure struct {
 // While no destination is enabled the failures are stored but the collector is
 // not marked, so its next failure reports it again. Nothing is written when the
 // monitoring generation is no longer active.
-func (s *Store) RecordCollectorHealth(ctx context.Context, generation int64, failures []CollectorFailure, messages notify.Context) error {
+func (s *Store) RecordCollectorHealth(ctx context.Context, generation int64, failures []CollectorFailure, messages notify.Context) (err error) {
+	defer func() { err = storageWriteError(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -884,10 +885,7 @@ func (s *Store) RecordCollectorHealth(ctx context.Context, generation int64, fai
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return storageWriteError(err)
-	}
-	return nil
+	return tx.Commit()
 }
 
 // UnstoredResultsError is the last error of a collector that answered, but

@@ -403,8 +403,9 @@ reports those changes, unless they were undone in the meantime.
 While this lasts:
 
 - The Status page shows since when, when the last attempt was, and whether the
-  database limit or the volume is the cause. It never shows the database error
-  itself; that is in the log as `apply collected inventory`.
+  cause is a lack of space (the database limit or a full volume) or another
+  write error. It never shows the database error itself; that is in the log as
+  `apply collected inventory`.
 - `/readyz` reports `degraded` and stays at `200`, and the read-only API reports
   `"degraded": true`.
 - `tailstate_poll_apply_failures_total` rises with every poll that is not
@@ -415,6 +416,8 @@ While this lasts:
 - TailState tries again every 30 seconds. If the time of the next poll cannot be
   stored either, it is kept in memory, so a full volume does not cause a poll
   every second. A new webhook event and **Reconcile now** still poll at once.
+- If Tailscale does not answer either, the failed poll cannot be stored and
+  counts in the same way.
 - If the database still accepts small writes, the failure is also stored for
   each collector that answered. From the third one in a row a
   [health notice](notifications.md#collector-health-alerts) is sent, provided

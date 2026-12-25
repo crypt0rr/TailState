@@ -338,3 +338,70 @@ func TestStorageLimitReachedIsStoredAsAFailure(t *testing.T) {
 		t.Fatalf("recorded changes=%d err=%v, want the change that did not fit", len(page.Batches), err)
 	}
 }
+
+// TestStorageFaultStaysVisibleWhileTailscaleFails adds an outage of the API to
+// a database that refuses every write. A poll without any answer has only its
+// failures to store, so its batch is empty and succeeds. That must not count as
+// recovery: nothing else reports either fault.
+func TestStorageFaultStaysVisibleWhileTailscaleFails(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name        string
+		answerFirst bool
+	}{
+		{"after a poll that was answered", true},
+		{"from the start of the storage fault", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := newVirtualTailnet(t)
+			st, settings, db := monitorTestStoreWithDB(t)
+			engine := api.engine(st)
+			poll := func() bool {
+				return engine.poll(ctx, api.client(), settings, []string{"users", "webhooks"}, true)
+			}
+			setOutage := func(down bool) {
+				api.set(func(a *virtualTailnet) { a.broken["tailnet/-/users"], a.broken["tailnet/-/webhooks"] = down, down })
+			}
+			if !poll() {
+				t.Fatal("baseline poll failed")
+			}
+			accept := refuseWrites(t, db, "collector_state", "events", "outbox", "snapshots")
+			var want uint64
+			if test.answerFirst {
+				if poll() {
+					t.Fatal("a poll that was not stored succeeded")
+				}
+				want++
+			}
+			setOutage(true)
+			for range 2 {
+				if poll() {
+					t.Fatal("a poll without an answer succeeded")
+				}
+				want++
+			}
+			unstored, failing := engine.UnstoredResults()
+			if !failing || unstored.Reason != unstoredStorageFull || engine.PollApplyFailures() != want {
+				t.Fatalf("unstored=%+v failing=%v failures=%d, want %d failures of a full database", unstored, failing, engine.PollApplyFailures(), want)
+			}
+			status := engineStatus(t, st, engine)
+			if !status.BaselineDegraded || collectorState(t, status, "users").FailureCount != int(want) {
+				t.Fatalf("status during both faults: degraded=%v users=%+v", status.BaselineDegraded, collectorState(t, status, "users"))
+			}
+
+			// With room again the outage is an ordinary collector failure.
+			accept()
+			poll()
+			if unstored, failing := engine.UnstoredResults(); failing {
+				t.Fatalf("a stored failure still counts as unstored: %+v", unstored)
+			}
+			if users := collectorState(t, engineStatus(t, st, engine), "users"); users.FailureCount != 1 || users.LastError == store.UnstoredResultsError {
+				t.Fatalf("users during the outage alone: %+v", users)
+			}
+			setOutage(false)
+			if !poll() || engineStatus(t, st, engine).BaselineDegraded {
+				t.Fatal("still degraded after both faults")
+			}
+		})
+	}
+}

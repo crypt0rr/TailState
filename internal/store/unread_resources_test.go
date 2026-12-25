@@ -199,6 +199,40 @@ func TestAttributionBoundIsPerCollector(t *testing.T) {
 	}
 }
 
+// TestRemovalDoesNotWidenTheBoundOfOtherChanges checks the rule within one
+// collector: a confirmed removal is searched from one polling interval earlier,
+// but an edit the previous poll already reported explains no later change on a
+// device that poll did return.
+func TestRemovalDoesNotWidenTheBoundOfOtherChanges(t *testing.T) {
+	polls := newDetailPolls(t)
+	now := time.Now().UTC()
+	edited := now.Add(-15 * time.Minute)
+	polls.lookup.entries = []model.AuditEntry{
+		nodeEntry("alice", "n1", "UPDATE", "ACL_TAGS", edited),
+		nodeEntry("bob", "n2", "DELETE", "", edited),
+	}
+	poll := func(fetched time.Time, resources ...model.Resource) map[string]string {
+		t.Helper()
+		results := []model.Collected{{Collector: "devices", ObservedAt: fetched, Resources: resources}}
+		batch, err := polls.st.ApplyBatchWithOptions(context.Background(), polls.generation, results, notify.Context{}.Digest, BatchOptions{Attribute: polls.lookup.lookup, RemovalLookback: 10 * time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(batch.Changes) == 0 {
+			return nil
+		}
+		return eventChangedBy(t, polls.st, batch.ID)
+	}
+	poll(now.Add(-20*time.Minute), attributedDevice("d1", "n1", "db-01", "tag:a"), attributedDevice("d2", "n2", "web-01"))
+	if got := poll(now.Add(-10*time.Minute), attributedDevice("d1", "n1", "db-01", "tag:b"))["d1"]; got != "alice via admin console" {
+		t.Fatalf("the edit itself was changed by=%q", got)
+	}
+	changedBy := poll(now, attributedDevice("d1", "n1", "db-01", "tag:c"))
+	if changedBy["d1"] != model.ActorUnknown || changedBy["d2"] != "bob via admin console" {
+		t.Fatalf("changed by=%v, want an unknown actor for the later change and bob for the removal", changedBy)
+	}
+}
+
 // TestUnknownLastReadKeepsTheNarrowWindow covers every way the last read of a
 // device can be unknown. The change is then searched from the collector's last
 // success, so an edit from before it is not credited.

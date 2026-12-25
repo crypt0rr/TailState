@@ -30,9 +30,12 @@ func TestStoragePressureIsCheckedAfterEveryCleanupPass(t *testing.T) {
 	}
 	engine := New(st, "", "", "test")
 	engine.ConfigureNotifications("lab", "https://tailstate.example")
+	// Room for a slow machine: a transaction that overran its budget would be
+	// deferred instead of failing the pass.
+	options := store.CleanupOptions{Retention: time.Hour, TransactionBudget: time.Minute, PassBudget: 2 * time.Minute}
 	var backoff cleanupBackoff
 	for pass := 1; pass <= 2; pass++ {
-		engine.cleanupPass(ctx, store.CleanupOptions{Retention: time.Hour}, &backoff, pass == 1)
+		engine.cleanupPass(ctx, options, &backoff, pass == 1)
 		if failures := engine.CleanupMetrics().Failures; failures != uint64(pass) {
 			t.Fatalf("cleanup failures=%d after %d passes, want every pass to fail", failures, pass)
 		}
@@ -44,11 +47,11 @@ func TestStoragePressureIsCheckedAfterEveryCleanupPass(t *testing.T) {
 	// settings, check nothing.
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	engine.cleanupPass(cancelled, store.CleanupOptions{Retention: time.Hour}, &backoff, false)
+	engine.cleanupPass(cancelled, options, &backoff, false)
 	if _, err := db.ExecContext(ctx, "DELETE FROM settings; DELETE FROM meta WHERE key='storage_pressure_notified'"); err != nil {
 		t.Fatal(err)
 	}
-	engine.cleanupPass(ctx, store.CleanupOptions{Retention: time.Hour}, &backoff, false)
+	engine.cleanupPass(ctx, options, &backoff, false)
 	if got := len(renderedOutbox(t, db)); got != 1 {
 		t.Fatalf("queued messages=%d after a cancelled and an unconfigured pass, want 1", got)
 	}

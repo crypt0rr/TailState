@@ -557,7 +557,7 @@ Predictable noise is reduced in the digest without losing the audit trail:
   - A storage pressure notice is queued by the next check, at least hourly.
   - A condition that ends during the pause sends nothing, so no "recovered" message follows an "unhealthy" one that was never queued.
 
-  A notice that was already queued when its destination was disabled stays a dead letter; enable the destination and use **Retry dead letters** to send it. Recoveries, the possible-mass-removal notice, and release notifications describe a moment rather than a lasting condition, so they are not sent after a pause; the Status page and History show the current state.
+  A notice that was already queued when its destination was disabled stays a dead letter, and it still counts as sent: it is not repeated, and a "recovered" message can follow an "unhealthy" one that was dead-lettered. Enable the destination and use **Retry dead letters** to send it. Recoveries, the possible-mass-removal notice, and release notifications describe a moment rather than a lasting condition, so they are not sent after a pause; the Status page and History show the current state.
 
 ## Collector health alerts
 

@@ -378,7 +378,7 @@ To act on a notice, check the free space on the volume, raise
 `TAILSTATE_DATABASE_LIMIT_BYTES`, and restart TailState. To slow the growth of
 history instead, lower `TAILSTATE_EVENT_VALUE_LIMIT_BYTES`, which limits the
 values stored with new events; existing events are removed after 30 days.
-[Compaction](#compaction) returns free pages to the volume but does not lower
+[Compaction](#compaction) returns free pages to the volume but hardly lowers
 the pressure, because free pages do not count as used.
 
 These notices do **not** cover a full volume. They compare the database with

@@ -352,6 +352,7 @@ func (s *Server) settingsData(ctx context.Context, csrf string, configured bool,
 		} else {
 			slog.Error("load destination delivery state", "error", deliveryErr)
 		}
+		checkpointDestination := s.checkpointDestination(ctx)
 		data.Destinations = make([]destinationPage, 0, len(destinations))
 		for _, destination := range destinations {
 			kinds := map[string]bool{}
@@ -373,6 +374,7 @@ func (s *Server) settingsData(ctx context.Context, csrf string, configured bool,
 				Format:               destination.Format,
 				EffectiveFormat:      notify.FormatFor(destination.ServiceURL, destination.Format),
 				Pending:              pending[destination.ID],
+				ReceivesCheckpoints:  destination.ID == checkpointDestination,
 			})
 		}
 		enabled := 0
@@ -412,6 +414,11 @@ func (s *Server) diagnosticReport(ctx context.Context, request *http.Request) di
 		runtime.BaselineReason = status.BaselineReason
 		runtime.Destinations = status.Destinations
 		runtime.EnabledDestinations = status.EnabledDestinations
+	}
+	if checkpoints, err := s.store.EvidenceCheckpointHealth(ctx); err == nil {
+		runtime.EvidenceCheckpoints = checkpoints.State
+	} else {
+		slog.Error("load evidence checkpoint state", "error", err)
 	}
 	if metrics, err := s.store.StorageMetrics(ctx); err == nil {
 		limits := s.store.StorageLimits()

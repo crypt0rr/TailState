@@ -259,6 +259,58 @@ groups:
             log lines and free disk space.
           runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/operations.md#retention-cleanup
 
+  # These rules fire only on an installation where ledger checkpoints have been
+  # turned on with `tailstate evidence checkpoint`.
+  - name: tailstate-evidence
+    rules:
+      - alert: TailStateCheckpointDestinationUnavailable
+        expr: tailstate_evidence_checkpoint_state{state="destination_unavailable"} == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TailState sends no ledger checkpoints: their destination is disabled or removed"
+          description: >-
+            The notification destination chosen for signed evidence ledger
+            checkpoints cannot receive them. Enable it in Settings, or choose
+            another with tailstate evidence checkpoint -destination-id.
+          runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/evidence.md#checkpoint-state
+
+      - alert: TailStateCheckpointIntegrityError
+        expr: tailstate_evidence_checkpoint_state{state="integrity_error"} == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TailState's evidence ledger no longer holds the last checkpointed entry"
+          description: >-
+            The entry that was last sent as a checkpoint is missing or changed,
+            or the record of that checkpoint is unreadable, so no checkpoint is
+            sent. Keep a copy of the data directory and audit the ledger against
+            a checkpoint notification you received.
+          runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/evidence.md#checkpoint-state
+
+      # An idle ledger sends no checkpoint, so this rule also fires when nothing
+      # has changed for 14 days, unless the repeat is on: run
+      # `tailstate evidence checkpoint -repeat-days 7`, with fewer days than the
+      # threshold here. Without the repeat, leave this rule out or treat it as
+      # "no change and no checkpoint for 14 days".
+      - alert: TailStateCheckpointNotDelivered
+        expr: >-
+          time() - tailstate_evidence_checkpoint_last_delivered_timestamp_seconds > 14 * 86400
+          unless on (job, instance) tailstate_evidence_checkpoint_state{state=~"off|none_sent"} == 1
+        for: 1d
+        labels:
+          severity: warning
+        annotations:
+          summary: "TailState has not delivered a ledger checkpoint for more than 14 days"
+          description: >-
+            Ledger checkpoints are on, but none is known to have been delivered
+            in the last 14 days. On an idle ledger this is expected unless the
+            repeat is on (tailstate evidence checkpoint -repeat-days). Run
+            tailstate evidence checkpoint to see the state and the last delivery.
+          runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/evidence.md#checkpoint-state
+
 # Uncomment to alert when Prometheus cannot scrape TailState at all; none of the
 # rules above can fire in that case. Keep the job name in step with the
 # scrape_configs job_name in prometheus.yml.

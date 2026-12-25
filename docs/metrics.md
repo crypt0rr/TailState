@@ -66,6 +66,8 @@ resource, or user appears in a label.
 | Truncation | `tailstate_snapshot_truncations_total`, `tailstate_event_value_truncations_total`, `tailstate_history_page_truncations_total`, `tailstate_oversized_writes_rejected_total` | Snapshot truncation, event-value truncation, history-page truncation, and oversized raw writes represented by a metadata marker |
 | Retention cleanup | `tailstate_cleanup_runs_total`, `tailstate_cleanup_failures_total`, `tailstate_cleanup_remaining`, `tailstate_cleanup_remaining_passes_total`, `tailstate_cleanup_transactions_total`, `tailstate_cleanup_duration_seconds`, `tailstate_cleanup_rows_total{table=...}` | Retention cleanup progress (see [Retention cleanup](operations.md#retention-cleanup)) |
 | | `tailstate_cleanup_last_success_timestamp_seconds` | Unix time of the last retention pass that finished without error in this process; `0` until one does. The value is process-local, so it returns to `0` after a restart until the startup pass succeeds. |
+| Ledger checkpoints | `tailstate_evidence_checkpoint_state{state="off\|none_sent\|pending\|delivered\|failed\|destination_unavailable\|integrity_error\|unknown"}` | Exactly one state is `1` (see [Checkpoint state](evidence.md#checkpoint-state)) |
+| | `tailstate_evidence_checkpoint_last_delivered_timestamp_seconds`, `tailstate_evidence_checkpoint_last_delivered_sequence` | When the newest delivered checkpoint was accepted by its destination, and its ledger sequence; both are `0` until a delivery is known. They survive restarts and the retention of the notification itself. |
 | Sign-in forms | `tailstate_credential_challenge_total{action=...,outcome=...}`, `tailstate_credential_rejections_total{action=...}` | Credential form challenge outcomes and rejected submissions (see [Credential forms and throttling](security.md#credential-forms-and-throttling)) |
 
 These signals make storage pressure visible without exposing destination URLs, provider bodies, or message contents. Every metric family carries `# HELP` and `# TYPE` lines (the exposition passes `promtool check metrics`), and the response is rendered in full before it is sent: if a store query fails, the scrape receives a clean `500` rather than a partial `200` body.
@@ -93,6 +95,9 @@ validated in CI with `promtool check rules`:
 | `TailStateStorageLimitNotEnforced` | `tailstate_storage_limit_enforced == 0`: the database needs compaction |
 | `TailStateRetentionCleanupFailing` | Retention cleanup keeps failing |
 | `TailStateRetentionCleanupStale` | No retention pass has finished without error for two hours |
+| `TailStateCheckpointDestinationUnavailable` | The destination chosen for ledger checkpoints is disabled or removed |
+| `TailStateCheckpointIntegrityError` | The evidence ledger no longer holds the last checkpointed entry |
+| `TailStateCheckpointNotDelivered` | Ledger checkpoints are on, but none was delivered for 14 days. An idle ledger sends nothing, so this rule needs the [repeat](evidence.md#repeat-on-an-idle-ledger), with fewer days than the threshold, to be meaningful |
 
 Load the file with `rule_files` in `prometheus.yml`, scrape TailState with its
 bearer token, and tune thresholds and `for` durations to your polling

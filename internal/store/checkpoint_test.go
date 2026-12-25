@@ -481,3 +481,268 @@ func TestLedgerCheckpointStateIsSharedWithEarlierReleases(t *testing.T) {
 		t.Fatalf("state for an earlier release=%+v raw=%s err=%v", rolledBack, raw, err)
 	}
 }
+
+// checkpointHealth reads the reported state and fails on an error.
+func checkpointHealth(t *testing.T, st *Store) EvidenceCheckpointHealth {
+	t.Helper()
+	health, err := st.EvidenceCheckpointHealth(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return health
+}
+
+func setCheckpointMeta(t *testing.T, st *Store, key, value string) {
+	t.Helper()
+	if _, err := st.db.Exec("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestEvidenceCheckpointHealthReportsEveryState drives a real ledger into each
+// state an operator can meet, so that a quiet ledger, checkpoints that are off,
+// and checkpoints that stopped are told apart.
+func TestEvidenceCheckpointHealthReportsEveryState(t *testing.T) {
+	start := time.Date(2026, 10, 23, 0, 0, 0, 0, time.UTC)
+	send := func(status string) func(*testing.T, *Store, int64) {
+		return func(t *testing.T, st *Store, _ int64) {
+			enqueueCheckpoint(t, st, start, time.Hour)
+			if status != "" {
+				finishCheckpoint(t, st, status, start.Add(time.Minute))
+			}
+		}
+	}
+	covered := map[EvidenceCheckpointState]bool{}
+	for _, test := range []struct {
+		name  string
+		setup func(*testing.T, *Store, int64)
+		want  EvidenceCheckpointState
+	}{
+		{"turned off", func(t *testing.T, st *Store, id int64) {
+			send("delivered")(t, st, id)
+			if err := st.ClearEvidenceCheckpointDestination(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}, EvidenceCheckpointOff},
+		{"chosen, nothing sent", func(*testing.T, *Store, int64) {}, EvidenceCheckpointNoneSent},
+		{"queued", send(""), EvidenceCheckpointPending},
+		{"in flight", send("processing"), EvidenceCheckpointPending},
+		{"delivered", send("delivered"), EvidenceCheckpointDelivered},
+		{"dead-lettered", send("dead"), EvidenceCheckpointFailed},
+		{"destination disabled", func(t *testing.T, st *Store, id int64) {
+			send("delivered")(t, st, id)
+			if err := st.SetDestinationEnabled(context.Background(), id, false); err != nil {
+				t.Fatal(err)
+			}
+		}, EvidenceCheckpointDestinationUnavailable},
+		{"destination removed", func(t *testing.T, st *Store, id int64) {
+			send("delivered")(t, st, id)
+			if err := st.DeleteDestination(context.Background(), id); err != nil {
+				t.Fatal(err)
+			}
+		}, EvidenceCheckpointDestinationUnavailable},
+		{"unreadable destination", func(t *testing.T, st *Store, _ int64) {
+			setCheckpointMeta(t, st, evidenceCheckpointDestinationMeta, "none")
+		}, EvidenceCheckpointDestinationUnavailable},
+		{"anchored entry removed", func(t *testing.T, st *Store, id int64) {
+			send("delivered")(t, st, id)
+			sequence, _ := latestLedgerEntry(t, st)
+			truncateLedgerTail(t, st, sequence)
+		}, EvidenceCheckpointIntegrityError},
+		{"anchored entry changed", func(t *testing.T, st *Store, id int64) {
+			send("delivered")(t, st, id)
+			if _, err := st.db.Exec("UPDATE evidence_ledger SET entry_hash='changed' WHERE sequence=(SELECT MAX(sequence) FROM evidence_ledger)"); err != nil {
+				t.Fatal(err)
+			}
+		}, EvidenceCheckpointIntegrityError},
+		{"unreadable record", func(t *testing.T, st *Store, _ int64) {
+			setCheckpointMeta(t, st, evidenceCheckpointStateMeta, "{")
+		}, EvidenceCheckpointIntegrityError},
+		{"notification no longer stored", func(t *testing.T, st *Store, id int64) {
+			send("dead")(t, st, id)
+			removeCheckpointRows(t, st)
+		}, EvidenceCheckpointUnknown},
+		{"another destination chosen", func(t *testing.T, st *Store, id int64) {
+			send("delivered")(t, st, id)
+			other, err := st.SaveDestination(context.Background(), NotificationDestination{Name: "Other", ServiceURL: "mattermost://TailState@example.invalid/other", Enabled: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SetEvidenceCheckpointDestination(context.Background(), other); err != nil {
+				t.Fatal(err)
+			}
+		}, EvidenceCheckpointNoneSent},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st, _, destinationID := checkpointFixture(t)
+			test.setup(t, st, destinationID)
+			if got := checkpointHealth(t, st).State; got != test.want {
+				t.Fatalf("state=%q, want %q", got, test.want)
+			}
+		})
+		covered[test.want] = true
+	}
+	for _, state := range EvidenceCheckpointStates {
+		if !covered[state] {
+			t.Errorf("state %q has no case", state)
+		}
+	}
+	if len(covered) != len(EvidenceCheckpointStates) {
+		t.Errorf("states covered=%d listed=%d", len(covered), len(EvidenceCheckpointStates))
+	}
+}
+
+// TestLastDeliveredCheckpointOutlivesItsNotification checks that the newest
+// delivered checkpoint stays known after retention has removed its
+// notification, and that a newer checkpoint replaces it only once delivered.
+func TestLastDeliveredCheckpointOutlivesItsNotification(t *testing.T) {
+	st, _, _ := checkpointFixture(t)
+	start := time.Date(2026, 10, 23, 0, 0, 0, 0, time.UTC)
+	const interval = 6 * time.Hour
+	if health := checkpointHealth(t, st); health.DeliveredSequence != 0 || !health.DeliveredAt.IsZero() {
+		t.Fatalf("health before the first checkpoint=%+v", health)
+	}
+	first := enqueueCheckpoint(t, st, start, interval)
+	if health := checkpointHealth(t, st); health.DeliveredSequence != 0 {
+		t.Fatalf("queued checkpoint counted as delivered: %+v", health)
+	}
+	deliveredAt := start.Add(time.Minute)
+	finishCheckpoint(t, st, "delivered", deliveredAt)
+	want := func(when string, state EvidenceCheckpointState) {
+		t.Helper()
+		if health := checkpointHealth(t, st); health.State != state || health.DeliveredSequence != first.Sequence || !health.DeliveredAt.Equal(deliveredAt) {
+			t.Fatalf("health %s=%+v, want %s with sequence %d delivered %s", when, health, state, first.Sequence, deliveredAt)
+		}
+	}
+	want("before the next check", EvidenceCheckpointDelivered)
+	if checkpointAt(t, st, start.Add(15*time.Minute)) {
+		t.Fatal("delivered checkpoint sent again")
+	}
+	removeCheckpointRows(t, st)
+	want("after retention", EvidenceCheckpointDelivered)
+	advanceLedger(t, st, "after-retention")
+	second := enqueueCheckpoint(t, st, start.Add(interval), interval)
+	want("with a newer checkpoint queued", EvidenceCheckpointPending)
+	finishCheckpoint(t, st, "dead", start)
+	want("with a newer checkpoint dead", EvidenceCheckpointFailed)
+	finishCheckpoint(t, st, "delivered", start.Add(interval))
+	if health := checkpointHealth(t, st); health.DeliveredSequence != second.Sequence || !health.DeliveredAt.Equal(start.Add(interval)) {
+		t.Fatalf("health after the second delivery=%+v, want sequence %d", health, second.Sequence)
+	}
+}
+
+// TestLedgerCheckpointRepeatConfirmsAnIdleLedger checks the optional repeat: an
+// idle ledger sends the last checkpoint again with a new recorded time and a
+// valid signature once per repeat interval, and not at all while the repeat is
+// off, which is the default.
+func TestLedgerCheckpointRepeatConfirmsAnIdleLedger(t *testing.T) {
+	st, ctx, destinationID := checkpointFixture(t)
+	public, err := st.EvidenceSigningPublicKey(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	const interval, day = 6 * time.Hour, 24 * time.Hour
+	first := enqueueCheckpoint(t, st, start, interval)
+	finishCheckpoint(t, st, "delivered", start)
+	if checkpointAt(t, st, start.Add(30*day)) {
+		t.Fatal("checkpoint repeated while the repeat is off")
+	}
+	if err := st.SetEvidenceCheckpointRepeat(ctx, 7); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkpointStatus(t, st).RepeatDays; got != 7 {
+		t.Fatalf("repeat days=%d, want 7", got)
+	}
+	if checkpointAt(t, st, start.Add(7*day-time.Second)) {
+		t.Fatal("checkpoint repeated before the repeat interval passed")
+	}
+	repeated := enqueueCheckpoint(t, st, start.Add(7*day), interval)
+	if repeated.Sequence != first.Sequence || repeated.Head != first.Head || !repeated.RecordedAt.Equal(start.Add(7*day)) || repeated.Signature == first.Signature {
+		t.Fatalf("repeated checkpoint=%+v, first=%+v", repeated, first)
+	}
+	if err := VerifyLedgerCheckpoint(repeated, public); err != nil {
+		t.Fatalf("repeated checkpoint does not verify: %v", err)
+	}
+	// Still queued: a repeat would only add a second copy.
+	if checkpointAt(t, st, start.Add(14*day)) {
+		t.Fatal("checkpoint repeated while the last one is still queued")
+	}
+	finishCheckpoint(t, st, "delivered", start.Add(7*day))
+	if checkpointAt(t, st, start.Add(14*day-time.Second)) {
+		t.Fatal("checkpoint repeated twice in one repeat interval")
+	}
+	// A new ledger entry is sent at the normal interval, not at the repeat's.
+	advanceLedger(t, st, "moved")
+	moved := enqueueCheckpoint(t, st, start.Add(7*day+interval), interval)
+	if moved.Sequence <= first.Sequence {
+		t.Fatalf("checkpoint after a new entry has sequence %d, want more than %d", moved.Sequence, first.Sequence)
+	}
+	finishCheckpoint(t, st, "delivered", start.Add(7*day+interval))
+	if err := st.SetEvidenceCheckpointRepeat(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if checkpointAt(t, st, start.Add(60*day)) {
+		t.Fatal("checkpoint repeated after the repeat was turned off")
+	}
+	if got := checkpointRows(t, st, destinationID); got != 3 {
+		t.Fatalf("checkpoint notifications=%d, want 3", got)
+	}
+	for _, days := range []int{-1, MaxEvidenceCheckpointRepeatDays + 1} {
+		if err := st.SetEvidenceCheckpointRepeat(ctx, days); err == nil {
+			t.Fatalf("repeat of %d days was accepted", days)
+		}
+	}
+}
+
+// TestCheckpointDestinationChangesAreAuditedWithTheChange checks that choosing
+// a destination and turning checkpoints off each leave one audit record that
+// names the command line, that repeating the same choice leaves none, and that
+// a change is not saved when its record cannot be written.
+func TestCheckpointDestinationChangesAreAuditedWithTheChange(t *testing.T) {
+	st, ctx, destinationID := checkpointFixture(t)
+	target := fmt.Sprintf("destination:%d", destinationID)
+	records := func() []AdminAuditEntry {
+		t.Helper()
+		entries, err := st.RecentAdminAudit(ctx, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entries
+	}
+	check := func(count int, event string) {
+		t.Helper()
+		entries := records()
+		if len(entries) != count || entries[0].Event != event || entries[0].Target != target || entries[0].SessionRef != AuditActorCommandLine || entries[0].Outcome != AuditSuccess || entries[0].ClientIP != "" {
+			t.Fatalf("audit records=%+v, want %d with the newest %s for %s", entries, count, event, target)
+		}
+	}
+	check(1, AuditCheckpointDestinationChosen)
+	if err := st.SetEvidenceCheckpointDestination(ctx, destinationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetEvidenceCheckpointRepeat(ctx, 7); err != nil {
+		t.Fatal(err)
+	}
+	check(1, AuditCheckpointDestinationChosen)
+
+	if _, err := st.db.Exec("CREATE TRIGGER refuse_audit BEFORE INSERT ON admin_audit BEGIN SELECT RAISE(ABORT, 'refused'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClearEvidenceCheckpointDestination(ctx); err == nil {
+		t.Fatal("checkpoints were turned off without an audit record")
+	}
+	if got := checkpointHealth(t, st).DestinationID; got != destinationID {
+		t.Fatalf("destination after a refused change=%d, want %d", got, destinationID)
+	}
+	if _, err := st.db.Exec("DROP TRIGGER refuse_audit"); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		if err := st.ClearEvidenceCheckpointDestination(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(2, AuditCheckpointsTurnedOff)
+}

@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/crypt0rr/tailstate/internal/diagnostics"
 	"github.com/crypt0rr/tailstate/internal/model"
 	"github.com/crypt0rr/tailstate/internal/notify"
 	"github.com/crypt0rr/tailstate/internal/store"
@@ -169,7 +172,149 @@ func TestEvidenceCheckpointStatusShowsDelivery(t *testing.T) {
 	}
 	var out bytes.Buffer
 	printEvidenceCheckpointStatus(&out, store.EvidenceCheckpointStatus{DestinationID: 1})
-	if !strings.Contains(out.String(), "Last checkpoint: none\n") || strings.Contains(out.String(), "delivery") {
+	if !strings.Contains(out.String(), "Last checkpoint: none\n") || strings.Contains(out.String(), "Last checkpoint delivery") {
 		t.Fatalf("status without a checkpoint=%q", out.String())
 	}
+	// A failed checkpoint does not hide the older one that arrived.
+	out.Reset()
+	printEvidenceCheckpointStatus(&out, store.EvidenceCheckpointStatus{DestinationID: 1, LastSequence: 3, LastHead: "abc", LastSentAt: sent, LastDelivery: store.EvidenceCheckpointFailed, Health: store.EvidenceCheckpointHealth{State: store.EvidenceCheckpointFailed, DeliveredSequence: 2, DeliveredAt: sent}})
+	if want := "Last delivered checkpoint: sequence 2, delivered 2026-10-23T00:00:00Z\n"; !strings.Contains(out.String(), want) {
+		t.Fatalf("status=%q, want %q", out.String(), want)
+	}
+}
+
+// TestEvidenceCheckpointCommandSetsRepeatAndLeavesAuditRecords checks the repeat
+// option, and that the audit trail holds one record from the command line for
+// each change of destination and none for the repeat, a status call, or a change
+// that was refused.
+func TestEvidenceCheckpointCommandSetsRepeatAndLeavesAuditRecords(t *testing.T) {
+	dataDir := t.TempDir()
+	configureCommandEnvironment(t, dataDir)
+	_, st, err := load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	destinationID, err := st.SaveDestination(context.Background(), store.NotificationDestination{Name: "Ops", ServiceURL: "mattermost://TailState@example.invalid/ops", Enabled: true})
+	if err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	chosen := strconv.FormatInt(destinationID, 10)
+	status := func(want ...string) {
+		t.Helper()
+		out, err := captureStdout(t, func() error { return evidenceCheckpoint(nil) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range want {
+			if !strings.Contains(out, line) {
+				t.Fatalf("status lacks %q:\n%s", line, out)
+			}
+		}
+	}
+	run := func(args ...string) {
+		t.Helper()
+		if err := evidenceCheckpoint(args); err != nil {
+			t.Fatalf("evidence checkpoint %v: %v", args, err)
+		}
+	}
+	status("Checkpoint state: off\n", "Repeat while the ledger is idle: off\n")
+	run("-destination-id", chosen, "-repeat-days", "7")
+	status("Checkpoint state: none_sent", "Repeat while the ledger is idle: after 7 day(s) without a new checkpoint\n")
+	run("-repeat-days", "0")
+	status("Repeat while the ledger is idle: off\n")
+	for _, args := range [][]string{{"-repeat-days", "-1"}, {"-repeat-days", "366"}, {"-repeat-days", "7", "-clear"}} {
+		if err := evidenceCheckpoint(args); exitCode(err) != exitUsage {
+			t.Fatalf("evidence checkpoint %v exit=%d err=%v, want usage error", args, exitCode(err), err)
+		}
+	}
+	if err := evidenceCheckpoint([]string{"-destination-id", "999"}); err == nil {
+		t.Fatal("unknown destination was accepted")
+	}
+	run("-clear")
+
+	rows, err := commandDB(t, dataDir).Query("SELECT event,outcome,session_ref,client_ip,target FROM admin_audit ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var records []string
+	for rows.Next() {
+		var event, outcome, actor, client, target string
+		if err := rows.Scan(&event, &outcome, &actor, &client, &target); err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, strings.Join([]string{event, outcome, actor, client, target}, " "))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"checkpoint_destination_chosen success command-line  destination:" + chosen,
+		"checkpoints_turned_off success command-line  destination:" + chosen,
+	}
+	if !slices.Equal(records, want) {
+		t.Fatalf("audit records=%q, want %q", records, want)
+	}
+}
+
+// TestDoctorReportsStoppedCheckpoints checks that doctor reports checkpoints
+// that stopped, as text and as JSON, and exits with the findings code when the
+// ledger no longer holds the last checkpointed entry.
+func TestDoctorReportsStoppedCheckpoints(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	configureCommandEnvironment(t, dataDir)
+	_, st, err := load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	destinationID, err := st.SaveDestination(ctx, store.NotificationDestination{Name: "Ops", ServiceURL: "mattermost://TailState@example.invalid/ops", Enabled: true})
+	if err == nil {
+		err = st.SetEvidenceCheckpointDestination(ctx, destinationID)
+	}
+	if closeErr := st.Close(); err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+	report := func(code, severity string, exit int) {
+		t.Helper()
+		text, textErr := captureStdout(t, func() error { return doctor(nil) })
+		output, jsonErr := captureStdout(t, func() error { return doctor([]string{"-json"}) })
+		if exitCode(textErr) != exit || exitCode(jsonErr) != exit {
+			t.Fatalf("doctor exits=%d and %d, want %d (%v)", exitCode(textErr), exitCode(jsonErr), exit, textErr)
+		}
+		var decoded diagnostics.Report
+		if err := json.Unmarshal([]byte(output), &decoded); err != nil {
+			t.Fatal(err)
+		}
+		var codes []string
+		for _, finding := range decoded.Findings {
+			if strings.HasPrefix(finding.Code, "evidence_checkpoint_") {
+				codes = append(codes, finding.Code)
+			}
+		}
+		if code == "" {
+			if len(codes) != 0 || strings.Contains(text, "evidence_checkpoint_") {
+				t.Fatalf("doctor reported %v for working checkpoints", codes)
+			}
+			return
+		}
+		if !slices.Equal(codes, []string{code}) || !strings.Contains(text, severity+" ["+code+"]") {
+			t.Fatalf("doctor findings=%v text=%q, want %s %s", codes, text, severity, code)
+		}
+	}
+	report("", "", exitOK)
+	db := commandDB(t, dataDir)
+	if _, err := db.Exec("UPDATE notification_destinations SET enabled=0 WHERE id=?", destinationID); err != nil {
+		t.Fatal(err)
+	}
+	report("evidence_checkpoint_destination_unavailable", "WARNING", exitOK)
+	// A record of a sent checkpoint whose ledger entry does not exist.
+	if _, err := db.Exec(`INSERT INTO meta(key,value) VALUES('evidence_checkpoint_state','{"sequence":3,"head":"abc","sent_at":"2026-10-23T00:00:00Z"}')`); err != nil {
+		t.Fatal(err)
+	}
+	report("evidence_checkpoint_integrity_error", "ERROR", exitFindings)
 }

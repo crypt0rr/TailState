@@ -248,7 +248,16 @@ Settings. Records are kept for 365 days and removed afterwards by the same
 bounded, resumable retention cleanup as other tables
 (`tailstate_cleanup_rows_total{table="admin_audit"}`).
 
-Command-line administration (`tailstate admin reset`, `admin rekey`,
+One command-line change is recorded as well. `tailstate evidence checkpoint`
+writes a record when it chooses another destination for
+[ledger checkpoints](evidence.md#ledger-checkpoints) (including the first one)
+and when `-clear` turns them off, because either change can end the copy of the
+ledger head kept outside the database. The record is written in the same
+transaction as the change, names the affected destination, has no client
+address, and shows `command-line` in place of a session reference. Its log line
+goes to the command's standard error.
+
+Other command-line administration (`tailstate admin reset`, `admin rekey`,
 `admin backup`, `admin compact`) is not recorded in the audit table: those
 commands run with direct access to the database and master key, outside any
 web session, and `admin rekey`/`admin compact` require the service to be

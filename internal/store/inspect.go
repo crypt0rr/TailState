@@ -143,6 +143,15 @@ func (s *ReadOnlyStore) StorageMetrics(ctx context.Context) (StorageMetrics, err
 	return s.store.StorageMetrics(ctx)
 }
 
+// EvidenceCheckpointHealth returns the state of ledger checkpoints using
+// read-only queries.
+func (s *ReadOnlyStore) EvidenceCheckpointHealth(ctx context.Context) (EvidenceCheckpointHealth, error) {
+	if s == nil || s.store == nil {
+		return EvidenceCheckpointHealth{}, errors.New("read-only store is unavailable")
+	}
+	return s.store.EvidenceCheckpointHealth(ctx)
+}
+
 // EnabledDestinationURLs returns the decrypted URLs of the enabled
 // notification destinations so diagnostics can check their parameters. The
 // URLs carry credentials: callers must derive bounded findings from them and

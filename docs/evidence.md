@@ -29,16 +29,15 @@ Audit the persisted evidence ledger explicitly with `tailstate evidence audit`. 
 The ledger lives in the database it protects, so a database-only audit cannot tell a truncated tail, or a tail whose stored head was rewritten to match, from a complete one. A ledger checkpoint keeps evidence of the head outside the database. Choose one enabled notification destination, and TailState sends a signed statement of the newest ledger entry to it:
 
 ```console
-tailstate evidence checkpoint                 # show the choice, the last checkpoint, and destination IDs
+tailstate evidence checkpoint                 # show the choice, the state, the last checkpoint, and destination IDs
 tailstate evidence checkpoint -destination-id 3
+tailstate evidence checkpoint -repeat-days 7  # optional: also confirm an idle ledger every 7 days
 tailstate evidence checkpoint -clear          # turn checkpoints off
 ```
 
-The command changes only the checkpoint settings, so it works while TailState runs. Like `admin reset`, a change takes the maintenance lock shared and refuses with an error while `admin compact` is replacing the database, so a change is never lost to the file replacement. Destinations are chosen by ID because their names need not be unique; the status output lists the IDs and never prints service URLs.
+The command changes only the checkpoint settings, so it works while TailState runs. Like `admin reset`, a change takes the maintenance lock shared and refuses with an error while `admin compact` is replacing the database, so a change is never lost to the file replacement. Destinations are chosen by ID because their names need not be unique; the status output lists the IDs and never prints service URLs. Choosing another destination and `-clear` each leave a record in the [administrative audit trail](security.md#administrative-audit-trail).
 
-TailState checks every 15 minutes and sends at most one checkpoint every six hours. A checkpoint is sent when the ledger has moved past the last one, so an idle ledger sends nothing and a delivered sequence is not sent twice. There are two exceptions. The last checkpoint is sent again, with a new recorded time and signature, when its notification was dead-lettered, and when you have chosen another destination since it was sent. Both wait until six hours have passed since the last checkpoint. A checkpoint that is still queued, or whose outcome is unknown, is not repeated. The dead letter itself stays listed until you retry it or retention removes it.
-
-`tailstate evidence checkpoint` shows the delivery of the last checkpoint: `pending` (queued or being sent), `delivered`, `failed` (dead-lettered), or `unknown` (its notification is no longer stored, or a release before v0.21.0 sent it).
+TailState checks every 15 minutes and sends at most one checkpoint every six hours. A checkpoint is sent when the ledger has moved past the last one, so by default an idle ledger sends nothing and a delivered sequence is not sent twice. There are two exceptions. The last checkpoint is sent again, with a new recorded time and signature, when its notification was dead-lettered, and when you have chosen another destination since it was sent. Both wait until six hours have passed since the last checkpoint. A checkpoint that is still queued, or whose outcome is unknown, is not repeated. The dead letter itself stays listed until you retry it or retention removes it. An optional [repeat](#repeat-on-an-idle-ledger) confirms an idle ledger.
 
 A checkpoint is a system notification for the chosen destination only: routing and mute rules do not apply, and delivery is at-least-once like every other notification. The message shows the sequence, the ledger head (the lowercase hexadecimal SHA-256 entry hash), the recorded time in whole seconds (UTC), the signing key ID, and the Ed25519 signature. The signature covers this text, one value per line with no trailing newline:
 
@@ -60,6 +59,31 @@ tailstate evidence audit -min-sequence 42 -expect-head <head-from-notification>
 
 The audit verifies the whole chain first, then exits with code 3 if the ledger ends before sequence 42 or the entry at sequence 42 has a different hash. `-expect-head` requires `-min-sequence`; `-min-sequence` alone checks only the length. A passing audit reports `checkpoint_sequence=42 checkpoint_head=matched`.
 
-A checkpoint proves the head as it was when the checkpoint was sent. It cannot prove entries that were never checkpointed, and an attacker who holds both the master key and the signing key can still issue new checkpoints. It does make a truncated or rewritten tail detectable for anyone who kept an earlier checkpoint. If the chosen destination is disabled or removed, nothing is sent and the service logs a warning until you choose another destination.
+A checkpoint proves the head as it was when the checkpoint was sent. It cannot prove entries that were never checkpointed, and an attacker who holds both the master key and the signing key can still issue new checkpoints. It does make a truncated or rewritten tail detectable for anyone who kept an earlier checkpoint.
 
-The setting and the last checkpoint are stored in the existing `meta` table, so the feature adds no schema change. Releases before this feature ignore the setting and reject the `-min-sequence` and `-expect-head` flags; checkpoints that were already delivered remain valid and can still be checked against the public key.
+The settings and the last checkpoint are stored in the existing `meta` table, so the feature adds no schema change. v0.20 releases ignore the repeat and the recorded delivery, and keep working with the rest after an image rollback; a checkpoint they send has the state `unknown` after the next upgrade. Releases before this feature ignore the setting and reject the `-min-sequence` and `-expect-head` flags; checkpoints that were already delivered remain valid and can still be checked against the public key.
+
+### Checkpoint state
+
+`tailstate evidence checkpoint` shows one state for the feature, the delivery of the last checkpoint, and the last checkpoint known to be delivered. The same state is exported as `tailstate_evidence_checkpoint_state` (see [Metrics](metrics.md#metric-reference)):
+
+| State | Meaning | `doctor` finding |
+| --- | --- | --- |
+| `off` | No destination is chosen | None |
+| `none_sent` | No checkpoint has been sent to the chosen destination yet: the ledger is empty, checkpoints were just turned on, or the destination was changed | None |
+| `pending` | The last checkpoint is queued or being sent | None |
+| `delivered` | The destination accepted the last checkpoint | None |
+| `failed` | The notification was dead-lettered; the checkpoint is sent again | `evidence_checkpoint_failed` (warning) |
+| `destination_unavailable` | The chosen destination is disabled or removed. Nothing is sent, and the service logs a warning when a checkpoint is due, until you enable it or choose another one | `evidence_checkpoint_destination_unavailable` (warning) |
+| `integrity_error` | The ledger no longer holds the entry of the last checkpoint, or the record of that checkpoint is unreadable. Nothing is sent | `evidence_checkpoint_integrity_error` (error, exit code `3`) |
+| `unknown` | It is not recorded whether the last checkpoint arrived: its notification is no longer stored, or a release before v0.21.0 sent it | `evidence_checkpoint_unknown` (information) |
+
+The Settings page marks the destination that receives checkpoints and warns, before and after the action, that disabling or removing it stops them. The action itself is not blocked.
+
+[`prometheus/alerts.yml`](prometheus/alerts.yml) has rules for an unavailable destination, an integrity error, and no delivered checkpoint for 14 days.
+
+### Repeat on an idle ledger
+
+Without new ledger entries no checkpoint is sent, so for the recipient a quiet tailnet looks the same as checkpoints that stopped. `-repeat-days N` (1 to 365) makes silence meaningful: when no checkpoint has been sent for N days because the ledger has not moved, the last one is sent again with the same sequence and head and a new recorded time and signature. It then confirms that the ledger still holds that entry. `-repeat-days 0` turns the repeat off, which is the default. The setting is kept when you use `-clear`.
+
+The alert for no delivered checkpoint depends on this. On an idle ledger it means something only with the repeat on and with fewer days than the alert's threshold, for example `-repeat-days 7` with the shipped 14 days.

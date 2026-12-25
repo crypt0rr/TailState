@@ -38,8 +38,15 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "metrics unavailable", http.StatusInternalServerError)
 		return
 	}
+	checkpoints, err := s.store.EvidenceCheckpointHealth(r.Context())
+	if err != nil {
+		slog.Error("load evidence checkpoint metrics", "error", err)
+		http.Error(w, "metrics unavailable", http.StatusInternalServerError)
+		return
+	}
 	var body bytes.Buffer
 	s.writeMetrics(&body, status, storage, s.store.StorageLimits())
+	writeCheckpointMetrics(&body, checkpoints)
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(body.Len()))
 	_, _ = w.Write(body.Bytes())
@@ -229,6 +236,17 @@ func (s *Server) writeMetrics(b *bytes.Buffer, status store.Status, storage stor
 	for _, collector := range collectors {
 		fmt.Fprintf(b, "tailstate_resources{collector=%q} %d\n", collector, status.ResourceCounts[collector])
 	}
+}
+
+// writeCheckpointMetrics writes the state of evidence ledger checkpoints and
+// the newest checkpoint known to have been delivered.
+func writeCheckpointMetrics(b *bytes.Buffer, checkpoints store.EvidenceCheckpointHealth) {
+	metricFamily(b, "tailstate_evidence_checkpoint_state", "gauge", "Evidence ledger checkpoint state; exactly one state is 1.")
+	for _, candidate := range store.EvidenceCheckpointStates {
+		fmt.Fprintf(b, "tailstate_evidence_checkpoint_state{state=%q} %d\n", candidate, boolMetric(candidate == checkpoints.State))
+	}
+	metricValue(b, "tailstate_evidence_checkpoint_last_delivered_timestamp_seconds", "gauge", "Unix time the newest delivered evidence ledger checkpoint was accepted by its destination; 0 until one is known to be delivered.", unixSeconds(checkpoints.DeliveredAt))
+	metricValue(b, "tailstate_evidence_checkpoint_last_delivered_sequence", "gauge", "Ledger sequence of the newest delivered evidence ledger checkpoint; 0 until one is known to be delivered.", checkpoints.DeliveredSequence)
 }
 
 func (s *Server) metricsAuthorized(r *http.Request) bool {

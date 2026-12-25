@@ -53,7 +53,7 @@ func (s *Server) historyExport(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAuth(w, r, false); !ok {
 		return
 	}
-	if problems := evidenceQueryProblems(r.URL.Query()); len(problems) > 0 {
+	if problems := evidenceQueryProblems(url.ParseQuery(r.URL.RawQuery)); len(problems) > 0 {
 		http.Error(w, "history export refused: "+strings.Join(problems, " "), http.StatusBadRequest)
 		return
 	}
@@ -163,8 +163,15 @@ func historyFilter(r *http.Request) store.HistoryFilter {
 // but not valid. historyFilter ignores such a value. The API refuses it,
 // because a client would otherwise silently receive more than it asked for.
 // An empty value counts as absent: the History form submits every field.
-func historyQueryProblems(query url.Values) []string {
+//
+// parseErr is the error of url.ParseQuery, which leaves out a value that it
+// cannot decode, such as "severity=high%". Without it that value would look
+// absent.
+func historyQueryProblems(query url.Values, parseErr error) []string {
 	var problems []string
+	if parseErr != nil {
+		problems = append(problems, "The query string has a value that cannot be decoded; write % as %25 and ; as %3B.")
+	}
 	check := func(name, want string, valid func(value string) bool) {
 		if value := strings.TrimSpace(query.Get(name)); value != "" && !valid(value) {
 			problems = append(problems, "The "+name+" value must be "+want+".")
@@ -200,10 +207,10 @@ func historyQueryProblems(query url.Values) []string {
 // evidenceQueryProblems is historyQueryProblems for an evidence export. An
 // export only pages towards older batches, so it refuses "after" instead of
 // ignoring it. The value 0 asks for nothing and stays valid.
-func evidenceQueryProblems(query url.Values) []string {
+func evidenceQueryProblems(query url.Values, parseErr error) []string {
 	after := strings.TrimSpace(query.Get("after"))
 	query.Del("after")
-	problems := historyQueryProblems(query)
+	problems := historyQueryProblems(query, parseErr)
 	if after != "" && after != "0" {
 		problems = append(problems, "An evidence export does not support the after value; use cursor to page towards older batches.")
 	}
@@ -213,8 +220,8 @@ func evidenceQueryProblems(query url.Values) []string {
 // historyFilterError tells a History page user which values historyFilter
 // ignored, and that a reversed date range cannot match anything.
 func historyFilterError(r *http.Request) string {
-	query := r.URL.Query()
-	messages := historyQueryProblems(query)
+	query, parseErr := url.ParseQuery(r.URL.RawQuery)
+	messages := historyQueryProblems(query, parseErr)
 	if len(messages) > 0 {
 		messages = append(messages, "Values that are not valid were ignored.")
 	}

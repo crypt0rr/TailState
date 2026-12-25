@@ -742,6 +742,23 @@ func TestInvalidHistoryQueryValuesAreNeverIgnoredSilently(t *testing.T) {
 	if response := apiGet(f.server, "/api/v1/history?severity=critical&batch=abc", token); !strings.Contains(response.Body.String(), "severity value") || !strings.Contains(response.Body.String(), "batch value") {
 		t.Fatalf("two invalid values: %s", response.Body.String())
 	}
+	// url.URL.Query leaves out a value that it cannot decode, which would
+	// drop the filter without a trace.
+	for _, query := range []string{"severity=high%", "batch=5%zz", "limit=1;cursor=1", "resource=50%"} {
+		for _, response := range []*httptest.ResponseRecorder{
+			apiGet(f.server, "/api/v1/history?"+query, token),
+			apiGet(f.server, "/api/v1/evidence?"+query, token),
+			authGet(t, f.server, "/history/export?"+query, f.cookies),
+		} {
+			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "cannot be decoded") {
+				t.Fatalf("undecodable %s: %d %s", query, response.Code, response.Body.String())
+			}
+		}
+		page := authGet(t, f.server, "/history?"+query, f.cookies)
+		if message := flashText(t, page.Body.String(), "error"); page.Code != http.StatusOK || !strings.Contains(message, "cannot be decoded") {
+			t.Fatalf("History page with undecodable %s: %d %q", query, page.Code, message)
+		}
+	}
 	// Evidence pages only towards older batches, so it cannot honor "after".
 	for _, response := range []*httptest.ResponseRecorder{
 		apiGet(f.server, "/api/v1/evidence?after=1", token),
@@ -767,6 +784,7 @@ func TestUsualHistoryQueryValuesStayValid(t *testing.T) {
 	}{
 		{query: "severity=Medium", severity: "medium", limit: 100, batches: 2},
 		{query: "severity=HIGH", severity: "high", limit: 100},
+		{query: "resource=50%25", limit: 100},
 		{query: "cursor=0", limit: 100, batches: 2},
 		{query: "after=0", limit: 100, batches: 2},
 		{query: "severity=&batch=&cursor=&after=&limit=&from=&to=", limit: 100, batches: 2},

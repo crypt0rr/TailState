@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -311,7 +312,7 @@ func (s *Server) apiHistory(w http.ResponseWriter, r *http.Request) {
 	if !s.apiAuthorize(w, r, store.ScopeHistoryRead) {
 		return
 	}
-	if problems := historyQueryProblems(r.URL.Query()); len(problems) > 0 {
+	if problems := historyQueryProblems(url.ParseQuery(r.URL.RawQuery)); len(problems) > 0 {
 		apiError(w, http.StatusBadRequest, "invalid_request", strings.Join(problems, " "))
 		return
 	}
@@ -375,7 +376,7 @@ func (s *Server) apiEvidence(w http.ResponseWriter, r *http.Request) {
 	if !s.apiAuthorize(w, r, store.ScopeEvidenceRead) {
 		return
 	}
-	if problems := evidenceQueryProblems(r.URL.Query()); len(problems) > 0 {
+	if problems := evidenceQueryProblems(url.ParseQuery(r.URL.RawQuery)); len(problems) > 0 {
 		apiError(w, http.StatusBadRequest, "invalid_request", strings.Join(problems, " "))
 		return
 	}

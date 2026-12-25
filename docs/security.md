@@ -318,10 +318,12 @@ batches), and a smaller value requests smaller parts.
 
 A `from`, `to`, `severity`, `batch`, `cursor`, `after`, or `limit` value that
 is present but not valid is refused with `400` (`invalid_request`) and a
-description that names the parameter, instead of being ignored. Severity is
-not case-sensitive, `cursor=0` and `after=0` start at the newest batch, a
-`limit` above 100 is reduced to 100, and an empty value counts as absent. An
-unknown `collector` or `event_type` is a valid filter that matches nothing.
+description that names the parameter, instead of being ignored. A query
+string that cannot be decoded, for example with a bare `%` or `;` in a value,
+is refused in the same way. Severity is not case-sensitive, `cursor=0` and
+`after=0` start at the newest batch, a `limit` above 100 is reduced to 100, and
+an empty value counts as absent. An unknown `collector` or `event_type` is a
+valid filter that matches nothing.
 Evidence refuses every `after` value except `0`, because an export only
 continues towards older batches.
 

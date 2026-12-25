@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/crypt0rr/tailstate/internal/model"
 	"github.com/crypt0rr/tailstate/internal/store"
 )
 
@@ -209,6 +210,20 @@ func TestUnstoredResultsCountOncePerCollector(t *testing.T) {
 	}
 	if got := queuedNotices(t, db, "collectors recovered"); got != 1 {
 		t.Fatalf("recovered notices=%d, want 1: %q", got, renderedOutbox(t, db))
+	}
+}
+
+// TestUnstoredResultsReplaceAnOlderPartialState keeps the status from blaming
+// the devices that failed before the fault for results that were not stored.
+func TestUnstoredResultsReplaceAnOlderPartialState(t *testing.T) {
+	engine := &Engine{}
+	for range 2 {
+		engine.unstored.failed([]model.Collected{{Collector: "device_details"}}, unstoredStorageFull, time.Now())
+	}
+	status := store.Status{BaselineReady: true, Collectors: []store.CollectorState{{Name: "device_details", Supported: true, Baseline: true, FailureCount: 1, LastError: "not found", Partial: true, PartialErrorCount: 2}}}
+	engine.AddUnstoredResults(&status)
+	if got := status.Collectors[0]; got.FailureCount != 2 || got.LastError != store.UnstoredResultsError || got.Partial || got.PartialErrorCount != 0 {
+		t.Fatalf("collector during the fault: %+v", got)
 	}
 }
 

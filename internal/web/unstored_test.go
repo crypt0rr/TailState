@@ -116,8 +116,8 @@ func TestUnstoredPollResultsAreVisibleToOperators(t *testing.T) {
 	}
 	response := authGet(t, server, "/status", cookies)
 	page := response.Body.String()
-	if response.Code != http.StatusOK || !strings.Contains(page, heading) {
-		t.Fatalf("status page during the fault (%d) does not report it: %s", response.Code, page)
+	if response.Code != http.StatusOK || !strings.Contains(page, heading) || !strings.Contains(page, store.UnstoredResultsError) {
+		t.Fatalf("status page during the fault (%d) does not report it and the failing collector: %s", response.Code, page)
 	}
 	assertAccessiblePage(t, "status", page)
 	apiStatus := apiGet(server, "/api/v1/status", token).Body.String()

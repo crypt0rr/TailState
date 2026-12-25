@@ -161,6 +161,9 @@ func (e *Engine) AddUnstoredResults(status *store.Status) {
 		if polls := e.unstored.polls[collector.Name]; collector.Supported && polls > collector.FailureCount {
 			collector.FailureCount = polls
 			collector.LastError = store.UnstoredResultsError
+			// As when the failure is stored: an earlier partial result is no
+			// longer the reason.
+			collector.Partial, collector.PartialErrorCount = false, 0
 		}
 		if held, found := e.unstored.deadlines[collector.Name]; found {
 			next := held.at.UTC()

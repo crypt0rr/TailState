@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,6 +36,11 @@ type Store struct {
 	// cleanupSuccessNanos is the completion time, in Unix nanoseconds, of the
 	// last retention pass that returned no error; 0 before the first one.
 	cleanupSuccessNanos atomic.Int64
+	// cleanupSelections maps a retention phase name to the number of rows its
+	// next transaction selects (int). A phase has an entry only after one of its
+	// transactions overran; without one it uses the full batch size. The entries
+	// outlive a pass, because a phase is halved at most once per pass.
+	cleanupSelections sync.Map
 }
 
 type Settings struct {
@@ -97,20 +103,21 @@ type Status struct {
 	WebhookPending      int
 	WebhookProcessing   int
 	WebhookDead         int
-	// WebhookOldestPending is when the oldest pending webhook trigger was
-	// received; the zero time means none is pending.
+	// WebhookOldestPending is when the oldest webhook trigger that is waiting
+	// or being reconciled was received; the zero time means there is none.
 	WebhookOldestPending time.Time
 	// OutboxOldestPending has one entry per active destination, in ID order.
-	// Each entry holds the enqueue time of that destination's oldest pending
-	// notification, or the zero time when none is pending.
+	// Each entry holds the enqueue time of that destination's oldest
+	// notification that is waiting or in flight, or the zero time when there is
+	// none.
 	OutboxOldestPending []DestinationOldestPending
 	// Attribution is the configuration audit log state for the current
 	// generation; its zero value means it has not been checked yet.
 	Attribution AttributionSource
 }
 
-// DestinationOldestPending reports when the oldest pending notification of one
-// active destination was enqueued.
+// DestinationOldestPending reports when the oldest notification of one active
+// destination that is waiting or in flight was enqueued.
 type DestinationOldestPending struct {
 	DestinationID int64
 	Enqueued      time.Time

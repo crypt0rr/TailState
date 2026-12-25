@@ -9,6 +9,7 @@
 #
 # Validate after editing:
 #   promtool check rules docs/prometheus/alerts.yml
+#   promtool test rules docs/prometheus/alerts_test.yml
 groups:
   - name: tailstate-delivery
     rules:
@@ -48,11 +49,11 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "TailState destination {{ $labels.destination }} has a notification pending for {{ $value | humanizeDuration }}"
+          summary: "TailState destination {{ $labels.destination }} has a notification undelivered for {{ $value | humanizeDuration }}"
           description: >-
-            The oldest notification waiting for this destination (the
-            destination label is its numeric ID) has not been delivered for an
-            hour. The destination is failing or unreachable, and younger
+            The oldest notification waiting or in flight for this destination
+            (the destination label is its numeric ID) has not been delivered for
+            an hour. The destination is failing or unreachable, and younger
             notifications for it wait behind that oldest one. Other destinations
             are not held back. Items are dead-lettered once their 24-hour
             delivery window expires.
@@ -167,13 +168,13 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "TailState webhook triggers have waited {{ $value | humanizeDuration }} for reconciliation"
+          summary: "TailState webhook triggers have been unreconciled for {{ $value | humanizeDuration }}"
           description: >-
-            The oldest verified Tailscale webhook delivery has waited an hour to
-            be reconciled, so the changes it reports wait for the scheduled
-            polls. Check collector health and the logs for reconciliation
-            errors. The trigger is dead-lettered once its 24-hour retry window
-            expires.
+            The oldest verified Tailscale webhook delivery, waiting or in flight,
+            has not been reconciled for an hour, so the changes it reports wait
+            for the scheduled polls. Check collector health and the logs for
+            reconciliation errors. The trigger is dead-lettered once its 24-hour
+            retry window expires.
           runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/monitoring.md#faster-reconciliation-with-tailscale-webhooks
 
       - alert: TailStateAttributionLookupsFailing
@@ -240,7 +241,7 @@ groups:
             "retention cleanup failed" error lines, which name the failing
             phase, and free disk space. Transactions that overrun their budget
             are logged as warnings and are not counted here; a backlog that
-            keeps overrunning shows as tailstate_cleanup_remaining at 1 instead.
+            keeps overrunning fires TailStateRetentionCleanupBacklog instead.
           runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/operations.md#retention-cleanup
 
       - alert: TailStateRetentionCleanupStale
@@ -257,6 +258,21 @@ groups:
             timestamp restarts from zero after a restart, so the startup pass
             must succeed before it recovers. Find the "retention cleanup failed"
             log lines and free disk space.
+          runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/operations.md#retention-cleanup
+
+      - alert: TailStateRetentionCleanupBacklog
+        expr: tailstate_cleanup_remaining == 1
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: "TailState retention cleanup has left expired rows behind for six hours"
+          description: >-
+            Retention passes finish, but each one leaves expired rows for the
+            next, so storage may keep growing. Find the "retention cleanup
+            transaction exceeded its budget" warnings, which name the table: the
+            host is too slow or too busy to remove those rows in time. Without
+            such warnings, a large backlog is still being removed.
           runbook_url: https://github.com/crypt0rr/TailState/blob/main/docs/operations.md#retention-cleanup
 
   # These rules fire only on an installation where ledger checkpoints have been

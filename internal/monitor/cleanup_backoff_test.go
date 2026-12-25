@@ -70,10 +70,10 @@ func TestPersistentCleanupErrorDoesNotRetryEverySecond(t *testing.T) {
 }
 
 // TestCleanupLogsTransactionOverrun runs one pass in which every transaction
-// overruns a one-nanosecond budget. The 300-event batch is oversized, so its
-// escalated retry removes it. Each overrun must be logged as a warning, the
-// pass must not count as a failure, and the next pass must wait on the first
-// backoff step instead of the continuation interval.
+// overruns a one-nanosecond budget. The only batch cannot be made smaller, so
+// its escalated retry removes it. Each overrun must be logged as a warning, the
+// pass must not count as a failure, and the next pass must follow after the
+// continuation interval.
 func TestCleanupLogsTransactionOverrun(t *testing.T) {
 	ctx := context.Background()
 	st, _, db := monitorTestStoreWithDB(t)
@@ -92,7 +92,7 @@ func TestCleanupLogsTransactionOverrun(t *testing.T) {
 
 	engine := New(st, "", "", "test", &scriptedSender{})
 	var backoff cleanupBackoff
-	delay := engine.cleanupPass(ctx, store.CleanupOptions{Retention: time.Hour, TransactionBudget: time.Nanosecond}, &backoff, false)
+	delay := engine.cleanupPass(ctx, store.CleanupOptions{Retention: time.Hour, TransactionBudget: time.Nanosecond, PassBudget: time.Minute}, &backoff, false)
 
 	warned := false
 	for _, line := range strings.Split(logs.String(), "\n") {
@@ -111,6 +111,53 @@ func TestCleanupLogsTransactionOverrun(t *testing.T) {
 		t.Fatalf("overrun counted as a failure: %+v", metrics)
 	}
 	if delay != cleanupContinuationInterval {
-		t.Fatalf("overrun pass delay=%s, want the first backoff step %s", delay, cleanupContinuationInterval)
+		t.Fatalf("overrun pass delay=%s, want the continuation interval %s", delay, cleanupContinuationInterval)
+	}
+}
+
+// TestCleanupBacksOffOnlyWhileStuck drains batches that each need the escalated
+// retry, one per pass. Passes that remove nothing while the selection shrinks
+// must back off, but passes that remove a batch must follow each other after the
+// continuation interval: at the hourly end of the backoff a busy tailnet adds
+// batches faster than they leave. A batch that does not fit the escalated retry
+// either must back off, even while other tables still lose rows.
+func TestCleanupBacksOffOnlyWhileStuck(t *testing.T) {
+	ctx := context.Background()
+	st, _, db := monitorTestStoreWithDB(t)
+	observed := time.Now().UTC().Add(-48 * time.Hour).Format("2006-01-02T15:04:05.000000000Z")
+	if _, err := db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5) INSERT INTO event_batches(id,generation,observed_at,change_count,created_at) SELECT i,1,?,1,? FROM n`, observed, observed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO events(batch_id,generation,observed_at,collector,event_type,resource_id,name,changes_json) SELECT id,1,?,'devices','changed','r','n','[]' FROM event_batches`, observed); err != nil {
+		t.Fatal(err)
+	}
+	engine := New(st, "", "", "test", &scriptedSender{})
+	var backoff cleanupBackoff
+	// Selections of 128 to 2 hold several batches, so the first escalated retry
+	// runs in the eighth pass.
+	for pass, removed := range []int{0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5} {
+		want := cleanupContinuationInterval
+		if removed == 0 {
+			want <<= pass
+		}
+		delay := engine.cleanupPass(ctx, store.CleanupOptions{Retention: time.Hour, TransactionBudget: time.Nanosecond, PassBudget: time.Minute}, &backoff, false)
+		var left int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM event_batches").Scan(&left); err != nil {
+			t.Fatal(err)
+		}
+		if left != 5-removed || delay != want {
+			t.Fatalf("pass %d left %d batches and delay=%s, want %d and %s", pass+1, left, delay, 5-removed, want)
+		}
+	}
+
+	undeletable := store.CleanupStats{
+		DeliveredOutboxDeleted: 10,
+		Remaining:              true,
+		Overruns:               []store.CleanupOverrun{{Phase: "event_batches"}, {Phase: "event_batches", Escalated: true}},
+	}
+	for _, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+		if got := backoff.overran(undeletable); got != want {
+			t.Fatalf("delay after a failed escalated retry=%s, want %s", got, want)
+		}
 	}
 }

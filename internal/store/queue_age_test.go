@@ -8,10 +8,11 @@ import (
 )
 
 // TestOldestPendingQueueAgesReadTheQueueHead pins what the queue-age gauges
-// report: each active destination's lowest pending row, ignoring delivered and
-// dead rows, the oldest pending webhook trigger, and an empty zero time when
-// nothing is pending. It also checks that the per-destination lookup is served
-// by the destination index.
+// report: each active destination's lowest row that is waiting or in flight,
+// ignoring delivered and dead rows, the oldest such webhook trigger, and an
+// empty zero time when there is none. A row being sent must keep its place, or
+// the age of a stuck queue would drop during every attempt. It also checks that
+// both lookups are served by the queue indexes.
 func TestOldestPendingQueueAgesReadTheQueueHead(t *testing.T) {
 	ctx := context.Background()
 	st := testStore(t)
@@ -26,6 +27,7 @@ func TestOldestPendingQueueAgesReadTheQueueHead(t *testing.T) {
 	pager := saveDestination("Pager")
 	chat := saveDestination("Chat")
 	idle := saveDestination("Idle")
+	hanging := saveDestination("Hanging")
 	removed := saveDestination("Removed")
 
 	insertOutbox := func(destinationID int64, status string, created time.Time) {
@@ -45,6 +47,10 @@ func TestOldestPendingQueueAgesReadTheQueueHead(t *testing.T) {
 	insertOutbox(pager, "pending", head)
 	insertOutbox(pager, "pending", now.Add(-1*time.Hour))
 	insertOutbox(chat, "dead", now.Add(-8*time.Hour))
+	// Hanging's head is being sent while a younger row waits behind it.
+	inFlight := now.Add(-6 * time.Hour)
+	insertOutbox(hanging, "processing", inFlight)
+	insertOutbox(hanging, "pending", now.Add(-2*time.Hour))
 	insertOutbox(removed, "pending", now.Add(-7*time.Hour))
 	if err := st.DeleteDestination(ctx, removed); err != nil {
 		t.Fatal(err)
@@ -78,6 +84,7 @@ func TestOldestPendingQueueAgesReadTheQueueHead(t *testing.T) {
 		{DestinationID: pager, Enqueued: head},
 		{DestinationID: chat},
 		{DestinationID: idle},
+		{DestinationID: hanging, Enqueued: inFlight},
 	}
 	got := status.OutboxOldestPending
 	if len(got) != len(want) {
@@ -89,37 +96,63 @@ func TestOldestPendingQueueAgesReadTheQueueHead(t *testing.T) {
 		}
 	}
 
-	rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+oldestPendingOutboxSQL())
+	// While the pending trigger is being reconciled a younger one waits, and the
+	// age must stay that of the trigger in flight.
+	claims, err := st.ClaimWebhookTriggers(ctx, 10, time.Minute)
 	if err != nil {
-		t.Fatalf("explain oldest pending outbox: %v", err)
-	}
-	defer rows.Close()
-	var plan []string
-	for rows.Next() {
-		var id, parent, unused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan = append(plan, detail)
-	}
-	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	searched := false
-	for _, step := range plan {
-		if strings.Contains(step, "AUTOMATIC") {
-			t.Errorf("plan step %q builds a temporary index; plan=%q", step, plan)
-		}
-		if strings.HasPrefix(step, "SCAN o") {
-			t.Errorf("plan step %q scans the outbox; plan=%q", step, plan)
-		}
-		if strings.Contains(step, "outbox_destination_status") {
-			searched = true
-		}
+	if len(claims) != 1 || claims[0].ID != pendingTrigger.ID {
+		t.Fatalf("claimed triggers = %+v, want the pending one", claims)
 	}
-	if !searched {
-		t.Errorf("plan does not search the outbox through outbox_destination_status; plan=%q", plan)
+	if _, _, err := st.RecordWebhookTrigger(ctx, strings.Repeat("2", 64), []string{"node.updated"}, []string{"devices"}); err != nil {
+		t.Fatal(err)
+	}
+	if status, err = st.Status(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !status.WebhookOldestPending.Equal(triggerHead) {
+		t.Fatalf("webhook oldest pending during an attempt = %v, want %v", status.WebhookOldestPending, triggerHead)
+	}
+
+	for _, lookup := range []struct{ query, index string }{
+		{oldestPendingOutboxSQL(), "outbox_destination_status"},
+		{oldestPendingWebhookTriggerSQL(), "webhook_triggers_due"},
+	} {
+		rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+lookup.query)
+		if err != nil {
+			t.Fatalf("explain %s: %v", lookup.query, err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		searched := false
+		for _, step := range plan {
+			if strings.Contains(step, "AUTOMATIC") {
+				t.Errorf("plan step %q builds a temporary index; plan=%q", step, plan)
+			}
+			// Only the short list of destinations may be read in full.
+			if strings.HasPrefix(step, "SCAN ") && step != "SCAN d" {
+				t.Errorf("plan step %q scans a queue table; plan=%q", step, plan)
+			}
+			if strings.HasPrefix(step, "SEARCH ") && strings.Contains(step, lookup.index) {
+				searched = true
+			}
+		}
+		if !searched {
+			t.Errorf("plan does not search through %s; plan=%q", lookup.index, plan)
+		}
 	}
 }
 

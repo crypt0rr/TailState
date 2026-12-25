@@ -5,8 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
 
 	"github.com/crypt0rr/tailstate/internal/model"
 	"github.com/crypt0rr/tailstate/internal/notify"
@@ -314,13 +318,14 @@ func TestRetentionBacklogPassesEndWithoutError(t *testing.T) {
 }
 
 // TestRetentionEscalatesOneOversizedBatchPerPass gives a transaction budget no
-// transaction can meet, so every transaction overruns. A pass spends its one
-// escalated retry on the first oversized batch; the second batch stays whole,
-// the pass reports Remaining without an error, and the next pass removes it.
+// transaction can meet, so every transaction overruns, and a pass budget that a
+// busy host can meet. A pass spends its one escalated retry on the first
+// oversized batch; the second batch stays whole, the pass reports Remaining
+// without an error, and the next pass removes it.
 func TestRetentionEscalatesOneOversizedBatchPerPass(t *testing.T) {
 	ctx := context.Background()
 	st, _ := retentionBatchFixture(t, 3000, 3000)
-	options := CleanupOptions{Retention: -time.Hour, TransactionBudget: time.Nanosecond}
+	options := CleanupOptions{Retention: -time.Hour, TransactionBudget: time.Nanosecond, PassBudget: time.Minute}
 	stats, err := st.CleanupWithOptions(ctx, options)
 	if err != nil || !stats.Remaining || stats.EventBatchesDeleted != 1 || stats.EventsDeleted != 3000 {
 		t.Fatalf("first pass stats=%+v err=%v", stats, err)
@@ -344,6 +349,184 @@ func TestRetentionEscalatesOneOversizedBatchPerPass(t *testing.T) {
 	stats, err = st.CleanupWithOptions(ctx, options)
 	if err != nil || stats.EventBatchesDeleted != 1 || len(batchEventCounts(t, st)) != 0 {
 		t.Fatalf("second pass stats=%+v err=%v", stats, err)
+	}
+}
+
+// slowBatchDelete replaces the delete of the event_batches phase with one that
+// overruns whenever a transaction selects more than fits rows, and removes the
+// batches otherwise. A phase running it needs a transaction budget of one
+// nanosecond: the overrun then does not depend on real time, and no delete is
+// quick enough to enlarge the selection again. The escalated retry, recognised
+// by its much later deadline, always fits. Each attempt is recorded in attempts
+// as its selection, negated for the escalated retry.
+func slowBatchDelete(phase *cleanupPhase, fits int, attempts *[]int) {
+	remove := phase.exec
+	phase.exec = func(ctx context.Context, db *sql.DB, query string, args []any) (int64, error) {
+		selection := args[len(args)-1].(int)
+		if deadline, _ := ctx.Deadline(); time.Until(deadline) > time.Minute {
+			*attempts = append(*attempts, -selection)
+		} else {
+			*attempts = append(*attempts, selection)
+			if selection > fits {
+				return 0, context.DeadlineExceeded
+			}
+		}
+		return remove(context.WithoutCancel(ctx), db, query, args)
+	}
+}
+
+// TestRetentionShrinksASelectionThatOverruns gives the event_batches phase a
+// delete that is too slow for a full selection. Each pass that overruns must
+// leave the phase with half the selection for the next one, until the selection
+// fits and the backlog drains, or until it is a single batch, which gets the
+// escalated budget once per pass whatever its event count. Every batch stays
+// complete until it is removed.
+func TestRetentionShrinksASelectionThatOverruns(t *testing.T) {
+	for _, test := range []struct {
+		name                string
+		batches, eventsEach int
+		// fits is the largest selection the delete can remove within its budget.
+		fits int
+		want [][]int
+	}{
+		// 16 transactions remove 128 batches; the last one finds none.
+		{name: "a smaller selection fits", batches: 128, eventsEach: 1, fits: 8, want: [][]int{
+			{128}, {64}, {32}, {16}, slices.Repeat([]int{8}, 17),
+		}},
+		// A selection of four holds two batches of two events, and a selection
+		// of two holds one. After the escalated retry the pass tries once more.
+		{name: "each batch is too slow on its own", batches: 3, eventsEach: 2, fits: 0, want: [][]int{
+			{128}, {64}, {32}, {16}, {8}, {4}, {2, -1, 2}, {2, -1, 2}, {2, -1, 2},
+		}},
+		{name: "the only batch cannot be made smaller", batches: 1, eventsEach: 100, fits: 0, want: [][]int{
+			{128, -1, 128},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			st := testStore(t)
+			insertExpiredBacklog(t, st, test.batches, test.eventsEach)
+			var got [][]int
+			for pass := 1; len(batchEventCounts(t, st)) > 0; pass++ {
+				if pass > len(test.want) {
+					t.Fatalf("the backlog is not drained after %d passes: selections=%v", pass-1, got)
+				}
+				var stats CleanupStats
+				var attempts []int
+				phase := cleanupPhaseNamed(t, &stats, time.Now(), "event_batches")
+				slowBatchDelete(&phase, test.fits, &attempts)
+				budget := cleanupBudget{deadline: time.Now().Add(24 * time.Hour), transaction: time.Nanosecond, escalation: time.Hour, batchSize: defaultCleanupBatchSize}
+				if _, err := st.runCleanupPhase(context.Background(), &stats, phase, &budget); err != nil {
+					t.Fatalf("pass %d failed: %v", pass, err)
+				}
+				got = append(got, attempts)
+				for id, count := range batchEventCounts(t, st) {
+					if count != test.eventsEach {
+						t.Fatalf("pass %d left batch %d holding %d of its %d events", pass, id, count, test.eventsEach)
+					}
+				}
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("selections per pass (negative for the escalated retry)=%v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+// TestRetentionCarriesOnPastAnUndeletableBatch runs whole passes against an
+// oldest batch whose delete never finishes. Every pass, both while the
+// selection shrinks and after it has reached one batch, must still clean every
+// later table, escalate at most once, and not charge the escalated retry to the
+// time left for those tables.
+func TestRetentionCarriesOnPastAnUndeletableBatch(t *testing.T) {
+	const escalatedTime = 20 * time.Millisecond
+	st := testStore(t)
+	insertExpiredBacklog(t, st, 3, 1)
+	expired := formatTimestamp(time.Now().UTC().Add(-48 * time.Hour))
+	auditExpired := formatTimestamp(time.Now().UTC().Add(-AdminAuditRetention - 24*time.Hour))
+	escalations := 0
+	for pass := 1; pass <= 9; pass++ {
+		for _, fixture := range []struct {
+			statement string
+			args      []any
+		}{
+			{`INSERT INTO events(batch_id,generation,observed_at,collector,event_type,resource_id,name,changes_json) VALUES(NULL,1,?,'devices','changed','orphan','orphan','[]')`, []any{expired}},
+			{`INSERT INTO api_tokens(name,token_hash,scopes,created_at,expires_at) VALUES('expired','expired-token-hash','read',?,?)`, []any{expired, expired}},
+			{`INSERT INTO admin_audit(created_at,event) VALUES(?,'expired.test')`, []any{auditExpired}},
+		} {
+			if _, err := st.db.Exec(fixture.statement, fixture.args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var stats CleanupStats
+		deadline := time.Now().Add(24 * time.Hour)
+		budget := cleanupBudget{deadline: deadline, transaction: time.Hour, escalation: 2 * time.Hour, batchSize: defaultCleanupBatchSize}
+		for _, phase := range cleanupPhases(&stats, time.Now(), time.Hour) {
+			want := cleanupPhaseDone
+			if phase.name == "event_batches" {
+				want = cleanupPhaseDeferred
+				phase.exec = func(ctx context.Context, _ *sql.DB, _ string, _ []any) (int64, error) {
+					// Only the escalated retry has more than an hour.
+					if limit, _ := ctx.Deadline(); time.Until(limit) > 90*time.Minute {
+						time.Sleep(escalatedTime)
+					}
+					return 0, context.DeadlineExceeded
+				}
+			}
+			if outcome, err := st.runCleanupPhase(context.Background(), &stats, phase, &budget); err != nil || outcome != want {
+				t.Fatalf("pass %d phase %s outcome=%v err=%v, want %v", pass, phase.name, outcome, err, want)
+			}
+		}
+		if stats.EventsDeleted != 1 || stats.APITokensDeleted != 1 || stats.AdminAuditDeleted != 1 {
+			t.Fatalf("pass %d did not clean the tables after the batch: %+v", pass, stats)
+		}
+		escalated := 0
+		for _, overrun := range stats.Overruns {
+			if overrun.Escalated {
+				escalated++
+			}
+		}
+		if moved := budget.deadline.Sub(deadline); escalated > 1 || moved < time.Duration(escalated)*escalatedTime {
+			t.Fatalf("pass %d escalated %d times and moved its deadline by %s, want at most one escalation, and its %s not charged", pass, escalated, moved, escalatedTime)
+		}
+		escalations += escalated
+	}
+	// Selections of 128 to 2 hold several batches, so the escalated budget is
+	// first used in the eighth pass.
+	if escalations != 2 {
+		t.Fatalf("nine passes escalated %d times, want 2", escalations)
+	}
+	if remaining := batchEventCounts(t, st); len(remaining) != 3 || remaining[1] != 1 {
+		t.Fatalf("batches=%v, want all three complete", remaining)
+	}
+}
+
+// TestRetentionSelectionRecoversAfterOverruns shrinks the selection of a plain
+// table with a budget that no transaction can meet, and then gives every
+// transaction ample time. The selection must reach one row and stay there, and
+// must return to its full size when transactions are quick again, so that a
+// busy moment does not slow down a backlog for good.
+func TestRetentionSelectionRecoversAfterOverruns(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	expired := formatTimestamp(time.Now().UTC().Add(-time.Hour))
+	if _, err := st.db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) INSERT INTO sessions(token_hash,csrf_hash,expires_at,created_at) SELECT 'expired-'||i,'csrf',?,? FROM n`, expired, expired); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{64, 32, 16, 8, 4, 2, 1, 1} {
+		stats, err := st.CleanupWithOptions(ctx, CleanupOptions{Retention: 24 * time.Hour, TransactionBudget: time.Nanosecond})
+		if err != nil || !stats.Remaining || stats.SessionsDeleted != 0 {
+			t.Fatalf("pass without enough time stats=%+v err=%v", stats, err)
+		}
+		if got, _ := st.cleanupSelections.Load("sessions"); got != want {
+			t.Fatalf("selection after an overrun=%v, want %d", got, want)
+		}
+	}
+	stats, err := st.CleanupWithOptions(ctx, CleanupOptions{Retention: 24 * time.Hour, TransactionBudget: time.Hour, PassBudget: 2 * time.Hour})
+	if err != nil || stats.Remaining || stats.SessionsDeleted != 300 {
+		t.Fatalf("pass with enough time stats=%+v err=%v", stats, err)
+	}
+	if got, _ := st.cleanupSelections.Load("sessions"); got != defaultCleanupBatchSize {
+		t.Fatalf("selection after quick transactions=%v, want %d", got, defaultCleanupBatchSize)
 	}
 }
 
@@ -432,6 +615,59 @@ func TestRetentionBudgetExpiringBeforeCommitIsAnOverrun(t *testing.T) {
 			}
 			if remaining := batchEventCounts(t, st); len(remaining) != len(original) {
 				t.Fatalf("a transaction that did not commit left batches=%v, want %v", remaining, original)
+			}
+		})
+	}
+}
+
+// TestRetentionCommitThatOutlastsItsBudgetCounts ends the context of a cleanup
+// transaction while its commit is running, as a budget does on a host with a
+// slow disk. The commit stands, so its rows must count as removed: reported as
+// an overrun, they would halve the selection of that table in every pass.
+func TestRetentionCommitThatOutlastsItsBudgetCounts(t *testing.T) {
+	for _, name := range []string{"sessions", "event_batches"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			st := testStore(t)
+			insertExpiredBacklog(t, st, 10, 1)
+			expired := formatTimestamp(time.Now().UTC().Add(-time.Hour))
+			if _, err := st.db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10) INSERT INTO sessions(token_hash,csrf_hash,expires_at,created_at) SELECT 'expired-'||i,'csrf',?,? FROM n`, expired, expired); err != nil {
+				t.Fatal(err)
+			}
+			conn, err := st.db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = conn.Raw(func(driverConn any) error {
+				driverConn.(sqlite.HookRegisterer).RegisterCommitHook(func() int32 {
+					cancel()
+					// Give the driver time to notice that the context has ended.
+					time.Sleep(50 * time.Millisecond)
+					return 0
+				})
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var stats CleanupStats
+			phase := cleanupPhaseNamed(t, &stats, time.Now(), name)
+			if _, err := st.cleanupTransaction(ctx, &stats, phase, 4, time.Hour); err != nil {
+				t.Fatalf("a transaction that committed was reported as failed: %v", err)
+			}
+			if ctx.Err() == nil {
+				t.Fatal("the context did not end during the commit")
+			}
+			var left int
+			if err := st.readDB().QueryRow("SELECT COUNT(*) FROM " + name).Scan(&left); err != nil {
+				t.Fatal(err)
+			}
+			if removed := stats.SessionsDeleted + stats.EventBatchesDeleted; left != 6 || removed != 4 {
+				t.Fatalf("%d rows left and %d counted as removed, want 6 and 4", left, removed)
 			}
 		})
 	}

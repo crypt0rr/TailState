@@ -254,7 +254,10 @@ the Tailscale admin console and enter its signing secret in **Settings**. The
 Settings page shows "Webhook acceleration: enabled" with the time of the last
 accepted delivery while a secret is stored, or "disabled" otherwise; the
 "Remove the configured webhook secret" option appears only when there is a
-secret to remove. Point the webhook at:
+secret to remove. If a save is refused or fails, the option stays ticked for
+the next attempt. After a successful save, the Status page names the settings
+that changed and says when the webhook secret was removed. Point the webhook
+at:
 
 ```text
 https://tailstate.example/webhooks/tailscale

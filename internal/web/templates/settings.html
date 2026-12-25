@@ -47,7 +47,7 @@
         <small id="settings-expiry-tags-help">Optional. Only warn for devices and auth keys with one of these tags (comma-separated).</small>
       </label>
     </div>
-    {{if .Webhook.Enabled}}<label class="check-label" for="settings-clear-webhook"><input id="settings-clear-webhook" type="checkbox" name="clear_webhook_secret"> <span>Remove the configured webhook secret</span></label>
+    {{if .Webhook.Enabled}}<label class="check-label" for="settings-clear-webhook"><input id="settings-clear-webhook" type="checkbox" name="clear_webhook_secret"{{if .Settings.ClearWebhookSecret}} checked{{end}}> <span>Remove the configured webhook secret</span></label>
     <label for="settings-clear-password">Current password <small>Required only to remove the webhook secret.</small>
       <input id="settings-clear-password" type="password" name="current_password" autocomplete="current-password">
     </label>{{end}}

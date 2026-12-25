@@ -282,6 +282,9 @@ type apiPage struct {
 	TruncationReason string `json:"truncation_reason,omitempty"`
 	BytesRead        int64  `json:"bytes_read"`
 	ByteLimit        int64  `json:"byte_limit"`
+	// SkippedBatches names the matching batches that this page left out
+	// because each one alone is larger than the byte budget.
+	SkippedBatches []int64 `json:"skipped_batches,omitempty"`
 }
 
 // rawJSON passes a normalized snapshot through when it is valid JSON and
@@ -299,9 +302,10 @@ func rawJSON(value string) json.RawMessage {
 
 // apiHistory streams one bounded History page as NDJSON: one "batch" line
 // per change batch and a final "page" line with links to the adjacent older
-// ("next", cursor=) and newer ("prev", after=) pages. Filters (collector,
-// event_type, resource, severity, batch, from/to dates), paging, and the byte
-// budget are the History page's own.
+// ("next", cursor=) and newer ("prev", after=) pages. The links continue past
+// a batch that is too large for any page, which the trailer names. Filters
+// (collector, event_type, resource, severity, batch, from/to dates), paging,
+// and the byte budget are the History page's own.
 func (s *Server) apiHistory(w http.ResponseWriter, r *http.Request) {
 	if !s.apiAuthorize(w, r, store.ScopeHistoryRead) {
 		return
@@ -342,7 +346,7 @@ func (s *Server) apiHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	trailer := apiPage{Type: "page", Batches: len(page.Batches), HasNext: page.HasNext, Truncated: page.Truncated, TruncationReason: page.TruncationReason, BytesRead: page.BytesRead, ByteLimit: page.ByteLimit}
+	trailer := apiPage{Type: "page", Batches: len(page.Batches), HasNext: page.HasNext, Truncated: page.Truncated, TruncationReason: page.TruncationReason, BytesRead: page.BytesRead, ByteLimit: page.ByteLimit, SkippedBatches: page.SkippedBatches}
 	link := func(key string, value int64) string {
 		values := historyQuery(filter)
 		values.Set(key, strconv.FormatInt(value, 10))

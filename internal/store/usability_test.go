@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -115,13 +116,122 @@ func TestHistoryNewerPageRespectsByteBudget(t *testing.T) {
 	if got := historyBatchIDs(page); fmt.Sprint(got) != fmt.Sprint([]int64{ids[1]}) || !page.Truncated || !page.HasPrev || page.PrevCursor != ids[1] || !page.HasNext {
 		t.Fatalf("budgeted newer page=%v truncated=%v hasPrev=%v prev=%d hasNext=%v", got, page.Truncated, page.HasPrev, page.PrevCursor, page.HasNext)
 	}
-	// A budget below one batch keeps a retry cursor just below it.
-	tiny, err := st.listHistory(ctx, HistoryFilter{Limit: 5, After: ids[0]}, 1, false)
+	// Batches larger than the whole budget are named, newest first, and the
+	// newer link continues past them.
+	tiny, err := st.listHistory(ctx, HistoryFilter{Limit: 1, After: ids[0]}, 1, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tiny.Batches) != 0 || !tiny.Truncated || tiny.PrevCursor != ids[1]-1 {
+	if len(tiny.Batches) != 0 || !tiny.Truncated || fmt.Sprint(tiny.SkippedBatches) != fmt.Sprint([]int64{ids[1]}) || !tiny.HasPrev || tiny.PrevCursor != ids[1] || !tiny.HasNext || tiny.NextCursor != ids[1] {
 		t.Fatalf("tiny newer page=%#v", tiny)
+	}
+	last, err := st.listHistory(ctx, HistoryFilter{Limit: 5, After: ids[0]}, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(last.SkippedBatches) != fmt.Sprint([]int64{ids[2], ids[1]}) || last.HasPrev || last.PrevCursor != 0 {
+		t.Fatalf("tiny last newer page=%#v", last)
+	}
+}
+
+// TestHistoryPagingNamesEveryOversizedBatchOnce follows the page links over a
+// history with batches that no page can hold. In both directions every batch
+// must be returned or named exactly once, and the chain must end.
+func TestHistoryPagingNamesEveryOversizedBatchOnce(t *testing.T) {
+	const budget = 4096
+	// Each letter is one batch, oldest first: s fits on a page, L does not.
+	for _, layout := range []string{"sLs", "Lss", "ssL", "sLLs", "LsLsL", "L", "LL", "ssssLssssL"} {
+		ctx := context.Background()
+		st := testStore(t)
+		var newestFirst, oversized []int64
+		for _, size := range layout {
+			events := 1
+			if size == 'L' {
+				events = 40
+			}
+			id := insertEvidenceBatches(t, st, 1, events, "", "device")[0]
+			newestFirst = append([]int64{id}, newestFirst...)
+			if size == 'L' {
+				oversized = append([]int64{id}, oversized...)
+			}
+		}
+		for _, limit := range []int{1, 2, 100} {
+			t.Run(fmt.Sprintf("%s limit %d", layout, limit), func(t *testing.T) {
+				// accounted merges the returned and the named batches of a page,
+				// newest first.
+				accounted := func(page HistoryPage) []int64 {
+					ids := append(historyBatchIDs(page), page.SkippedBatches...)
+					slices.SortFunc(ids, func(a, b int64) int { return int(b - a) })
+					return ids
+				}
+				var visited, named []int64
+				var pages []HistoryPage
+				filter := HistoryFilter{Limit: limit}
+				for {
+					if len(pages) > len(layout) {
+						t.Fatalf("paging towards older batches did not end: visited %v", visited)
+					}
+					page, err := st.listHistory(ctx, filter, budget, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					pages = append(pages, page)
+					visited = append(visited, accounted(page)...)
+					named = append(named, page.SkippedBatches...)
+					if len(page.SkippedBatches) > 0 && !page.Truncated {
+						t.Fatalf("page with skipped batches is not marked truncated: %#v", page)
+					}
+					if !page.HasNext {
+						break
+					}
+					filter = HistoryFilter{Limit: limit, Cursor: page.NextCursor}
+				}
+				if !slices.Equal(visited, newestFirst) || !slices.Equal(named, oversized) {
+					t.Fatalf("older chain visited %v and named %v, want %v and %v", visited, named, newestFirst, oversized)
+				}
+				// Page back from the oldest page to the newest batch.
+				page := pages[len(pages)-1]
+				visited, named = accounted(page), slices.Clone(page.SkippedBatches)
+				for steps := 0; page.HasPrev; steps++ {
+					if steps > len(layout) {
+						t.Fatalf("paging towards newer batches did not end: visited %v", visited)
+					}
+					var err error
+					if page, err = st.listHistory(ctx, HistoryFilter{Limit: limit, After: page.PrevCursor}, budget, false); err != nil {
+						t.Fatal(err)
+					}
+					visited = append(accounted(page), visited...)
+					named = append(slices.Clone(page.SkippedBatches), named...)
+				}
+				if !slices.Equal(visited, newestFirst) || !slices.Equal(named, oversized) {
+					t.Fatalf("newer chain visited %v and named %v, want %v and %v", visited, named, newestFirst, oversized)
+				}
+			})
+		}
+	}
+}
+
+// TestHistoryOversizedBatchOpensWhenNarrowed keeps a notification deep link
+// useful: the batch is named instead of silently missing, and a resource
+// filter shows the events that match it.
+func TestHistoryOversizedBatchOpensWhenNarrowed(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	older := insertEvidenceBatches(t, st, 1, 1, "", "device")[0]
+	oversized := insertEvidenceBatches(t, st, 1, 40, "", "device")[0]
+	page, err := st.listHistory(ctx, HistoryFilter{BatchID: oversized}, 4096, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Batches) != 0 || !slices.Equal(page.SkippedBatches, []int64{oversized}) || page.HasNext || page.HasPrev {
+		t.Fatalf("deep link to an oversized batch (older batch %d)=%#v", older, page)
+	}
+	narrowed, err := st.listHistory(ctx, HistoryFilter{BatchID: oversized, ResourceID: fmt.Sprintf("device-%d-7", oversized)}, 4096, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(narrowed.Batches) != 1 || len(narrowed.Batches[0].Events) != 1 || len(narrowed.SkippedBatches) != 0 || narrowed.Truncated {
+		t.Fatalf("narrowed oversized batch=%#v", narrowed)
 	}
 }
 

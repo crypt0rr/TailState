@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,6 +77,10 @@ func (s *Store) listHistory(ctx context.Context, filter HistoryFilter, byteLimit
 		candidates = candidates[:limit]
 	}
 	loadedBatches := make([]HistoryBatch, 0, len(candidates))
+	// accounted lists, in read order, the batches this page loads or names as
+	// skipped. The cursors continue on either side of them.
+	accounted := make([]int64, 0, len(candidates))
+	stopped := false
 	for _, batch := range candidates {
 		estimate, estimateErr := s.historyBatchByteEstimate(ctx, batch.ID, filter, includeLedgerPayload)
 		if estimateErr != nil {
@@ -83,8 +88,21 @@ func (s *Store) listHistory(ctx context.Context, filter HistoryFilter, byteLimit
 		}
 		if byteLimit > 0 && estimate > byteLimit-page.BytesRead {
 			page.Truncated = true
-			page.TruncationReason = "history page byte budget reached"
-			break
+			// An evidence export ends its part here instead of skipping an
+			// oversized batch, because a signed part must not leave out a
+			// matching batch.
+			if estimate <= byteLimit || includeLedgerPayload {
+				page.TruncationReason = "history page byte budget reached"
+				stopped = true
+				break
+			}
+			// The batch is larger than the whole budget, so no page can hold
+			// it. Name it and carry on; a cursor that waits for it would
+			// select it again forever.
+			page.TruncationReason = "a batch is larger than the history page byte budget"
+			page.SkippedBatches = append(page.SkippedBatches, batch.ID)
+			accounted = append(accounted, batch.ID)
+			continue
 		}
 		loaded, err := s.loadHistoryBatch(ctx, batch, filter, includeLedgerPayload)
 		if err != nil {
@@ -95,27 +113,32 @@ func (s *Store) listHistory(ctx context.Context, filter HistoryFilter, byteLimit
 				loaded.ChangeCount = len(loaded.Events)
 			}
 			loadedBatches = append(loadedBatches, loaded)
+			accounted = append(accounted, loaded.ID)
 			page.BytesRead += estimate
 		}
 	}
 	page.Batches = loadedBatches
+	hasMore := hasMoreByCount || stopped
+	// Continue behind the last batch this page accounts for. When every
+	// examined batch was empty by the time it was loaded, because its events
+	// were removed after selection, continue behind the last examined batch so
+	// the next request still advances; a zero cursor would loop.
+	var continuation int64
+	if len(accounted) > 0 {
+		continuation = accounted[len(accounted)-1]
+	} else if len(candidates) > 0 {
+		continuation = candidates[len(candidates)-1].ID
+	}
 	if ascending {
-		page.HasPrev = hasMoreByCount || page.Truncated
-		if page.HasPrev && len(page.Batches) > 0 {
-			page.PrevCursor = page.Batches[len(page.Batches)-1].ID
-		} else if page.Truncated && len(candidates) > 0 {
-			// Mirror of the descending case: retry the oversized batch.
-			page.PrevCursor = candidates[0].ID - 1
-		} else if hasMoreByCount && len(candidates) > 0 {
-			// Mirror of the descending case: continue above the newest examined batch.
-			page.PrevCursor = candidates[len(candidates)-1].ID
+		page.HasPrev = hasMore
+		if hasMore {
+			page.PrevCursor = continuation
 		}
-		for left, right := 0, len(page.Batches)-1; left < right; left, right = left+1, right-1 {
-			page.Batches[left], page.Batches[right] = page.Batches[right], page.Batches[left]
-		}
+		slices.Reverse(page.Batches)
+		slices.Reverse(page.SkippedBatches)
 		oldest := filter.After + 1
-		if len(page.Batches) > 0 {
-			oldest = page.Batches[len(page.Batches)-1].ID
+		if len(accounted) > 0 {
+			oldest = accounted[0]
 		}
 		if page.HasNext, err = s.historyHasBatch(ctx, filter, false, oldest); err != nil {
 			return HistoryPage{}, err
@@ -124,25 +147,14 @@ func (s *Store) listHistory(ctx context.Context, filter HistoryFilter, byteLimit
 			page.NextCursor = oldest
 		}
 	} else {
-		page.HasNext = hasMoreByCount || page.Truncated
-		if page.HasNext && len(page.Batches) > 0 {
-			page.NextCursor = page.Batches[len(page.Batches)-1].ID
-		} else if page.Truncated && len(candidates) > 0 {
-			// The first batch can be larger than the entire page budget. Leave a
-			// cursor just above it so the caller can retry after narrowing the
-			// filter or increasing the configured budget; the explicit reason makes
-			// that remediation visible instead of silently dropping the batch.
-			page.NextCursor = candidates[0].ID + 1
-		} else if hasMoreByCount && len(candidates) > 0 {
-			// Every examined batch was empty by the time it was loaded, because its
-			// events were removed after selection. Continue below the oldest examined
-			// batch so the next request still advances; a zero cursor would loop.
-			page.NextCursor = candidates[len(candidates)-1].ID
+		page.HasNext = hasMore
+		if hasMore {
+			page.NextCursor = continuation
 		}
 		if filter.Cursor > 0 {
 			newest := filter.Cursor - 1
-			if len(page.Batches) > 0 {
-				newest = page.Batches[0].ID
+			if len(accounted) > 0 {
+				newest = accounted[0]
 			}
 			if page.HasPrev, err = s.historyHasBatch(ctx, filter, true, newest); err != nil {
 				return HistoryPage{}, err

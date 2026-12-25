@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -406,7 +407,11 @@ func TestHistoryPageReportsUnrenderableBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !page.Truncated || len(page.Batches) != 0 || !page.HasNext || page.NextCursor != batchID+1 {
+	if !page.Truncated || page.TruncationReason == "" || len(page.Batches) != 0 || !slices.Equal(page.SkippedBatches, []int64{batchID}) {
+		t.Fatalf("unrenderable batch is not named=%#v", page)
+	}
+	// It is the only batch, so there is nothing to page to.
+	if page.HasNext || page.NextCursor != 0 || page.HasPrev {
 		t.Fatalf("unrenderable batch pagination=%#v", page)
 	}
 }

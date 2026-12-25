@@ -326,7 +326,12 @@ a `prev` path towards newer batches (both paths keep the filters and limit);
 and the `bytes_read` and
 `byte_limit` of the History page budget (`TAILSTATE_HISTORY_PAGE_LIMIT_BYTES`).
 A page stops at that budget, so follow `next` until `has_next` is false to
-read everything without duplicates. Each response is built completely before
+read everything without duplicates. A batch that is larger than the whole
+budget on its own fits on no page. The trailer then lists its ID in
+`skipped_batches` and sets `truncated`, and `next` and `prev` continue past it,
+so every matching batch is either returned or named exactly once. Read a named
+batch in parts with `batch=<id>` and a narrower filter such as `collector` or
+`resource`. Each response is built completely before
 it is sent. Token checks, status, history, and evidence are pure reads served
 from the read-only database pool, so the API keeps answering while a
 collector or cleanup holds the writer; the once-a-minute "last used" update

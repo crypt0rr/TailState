@@ -43,6 +43,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	if history.HasPrev {
 		data.HistoryPrevURL = historyNewerURL(filter, history.PrevCursor)
 	}
+	data.HistorySkipped = historySkipped(filter, history.SkippedBatches)
 	data.HistoryExportURL = historyExportURL(filter)
 	data.HistoryExportFields = historyExportFields(filter)
 	s.render(w, "history", data)
@@ -217,6 +218,28 @@ func historyNewerURL(filter store.HistoryFilter, after int64) string {
 	values := historyQuery(filter)
 	values.Set("after", strconv.FormatInt(after, 10))
 	return "/history?" + values.Encode()
+}
+
+// historySkippedBatch is a batch that is too large for one History page. URL
+// opens that batch alone with the active filters, so it can be narrowed; it is
+// empty when the page already shows only that batch.
+type historySkippedBatch struct {
+	ID  int64
+	URL string
+}
+
+func historySkipped(filter store.HistoryFilter, ids []int64) []historySkippedBatch {
+	skipped := make([]historySkippedBatch, 0, len(ids))
+	for _, id := range ids {
+		batch := historySkippedBatch{ID: id}
+		if filter.BatchID == 0 {
+			single := filter
+			single.BatchID = id
+			batch.URL = "/history?" + historyQuery(single).Encode()
+		}
+		skipped = append(skipped, batch)
+	}
+	return skipped
 }
 
 // historyExportPartURL requests the evidence pack part that follows a

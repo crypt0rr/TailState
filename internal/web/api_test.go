@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -133,7 +134,9 @@ type ndjsonLine struct {
 	ByteLimit  int64  `json:"byte_limit"`
 	Batches    int    `json:"batches"`
 	NextCursor int64  `json:"next_cursor"`
-	Events     []struct {
+	// SkippedBatches is the trailer's list of batches too large for a page.
+	SkippedBatches []int64 `json:"skipped_batches"`
+	Events         []struct {
 		Name   string          `json:"name"`
 		After  json.RawMessage `json:"after"`
 		Fields []struct {
@@ -284,6 +287,117 @@ func TestAPIHistoryPagesAreBoundedAndResumable(t *testing.T) {
 	batches, page := parseNDJSON(t, apiGet(f.server, "/api/v1/history?limit=1", token).Body.String())
 	if len(batches) != 1 || !page.HasNext || !strings.Contains(page.Next, "limit=1") {
 		t.Fatalf("limit not applied or not carried forward: %d %+v", len(batches), page)
+	}
+}
+
+// addOversizedBatch records one poll whose batch exceeds the fixture's 4 KiB
+// History budget, followed by one more small batch. It returns the oversized
+// batch ID.
+func (f *apiFixture) addOversizedBatch(t *testing.T) int64 {
+	t.Helper()
+	ctx := context.Background()
+	generation, err := f.st.SettingsGeneration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poll := func(hostname string) int64 {
+		t.Helper()
+		resources := []model.Resource{{ID: "device-1", Type: "device", Name: "server", Data: map[string]any{"hostname": hostname}}}
+		for index := range 40 {
+			id := fmt.Sprintf("fleet-%02d", index)
+			resources = append(resources, model.Resource{ID: id, Type: "device", Name: id, Data: map[string]any{"hostname": id}})
+		}
+		batch, err := f.st.ApplyBatchWithBatch(ctx, generation, []model.Collected{{Collector: "devices", Resources: resources}}, notify.TextDigest("poll"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if batch.ID == 0 {
+			t.Fatal("poll recorded no batch")
+		}
+		return batch.ID
+	}
+	oversized := poll("fleet-added")
+	poll("after-the-fleet")
+	return oversized
+}
+
+// TestAPIHistoryLinksContinuePastAnOversizedBatch follows the documented
+// contract over a history with a batch no page can hold: following "next"
+// until has_next is false visits every other batch once, names the oversized
+// one in skipped_batches once, and ends. "prev" does the same on the way back.
+func TestAPIHistoryLinksContinuePastAnOversizedBatch(t *testing.T) {
+	f := newAPIFixture(t, 3)
+	oversized := f.addOversizedBatch(t)
+	token := f.createToken(t, store.ScopeHistoryRead)
+	follow := func(target string, link func(body string) string) (seen map[int64]int, skipped []int64, last string) {
+		t.Helper()
+		seen = map[int64]int{}
+		for pages := 1; target != ""; pages++ {
+			if pages > 10 {
+				t.Fatalf("paging did not end; last request %s", target)
+			}
+			last = apiGet(f.server, target, token).Body.String()
+			batches, page := parseNDJSON(t, last)
+			for _, batch := range batches {
+				seen[batch.ID]++
+			}
+			skipped = append(skipped, page.SkippedBatches...)
+			target = link(last)
+		}
+		return seen, skipped, last
+	}
+	next := func(body string) string { _, page := parseNDJSON(t, body); return page.Next }
+	prev := func(body string) string { return pageLinks(t, body).Prev }
+	seen, skipped, last := follow("/api/v1/history?limit=100", next)
+	if len(seen) != 4 || seen[oversized] != 0 || fmt.Sprint(skipped) != fmt.Sprint([]int64{oversized}) {
+		t.Fatalf("next chain returned %v and named %v, want four other batches and [%d]", seen, skipped, oversized)
+	}
+	back, skipped, _ := follow(prev(last), prev)
+	if len(back) == 0 || back[oversized] != 0 || fmt.Sprint(skipped) != fmt.Sprint([]int64{oversized}) {
+		t.Fatalf("prev chain returned %v and named %v, want [%d]", back, skipped, oversized)
+	}
+	for id, count := range back {
+		if count != 1 {
+			t.Fatalf("prev chain returned batch %d %d times", id, count)
+		}
+	}
+
+	// The named batch can be read in parts by narrowing it.
+	batches, page := parseNDJSON(t, apiGet(f.server, "/api/v1/history?resource=fleet-07&batch="+strconv.FormatInt(oversized, 10), token).Body.String())
+	if len(batches) != 1 || batches[0].ID != oversized || len(batches[0].Events) != 1 || len(page.SkippedBatches) != 0 {
+		t.Fatalf("narrowed oversized batch=%+v page=%+v", batches, page)
+	}
+}
+
+// TestHistoryPageExplainsAnOversizedBatch checks the operator's view: the page
+// names the batch and links to it with the active filters, and the
+// notification deep link says why nothing is shown and how to narrow it
+// instead of claiming that no changes match.
+func TestHistoryPageExplainsAnOversizedBatch(t *testing.T) {
+	f := newAPIFixture(t, 1)
+	oversized := f.addOversizedBatch(t)
+	id := strconv.FormatInt(oversized, 10)
+	page := authGet(t, f.server, "/history?collector=devices", f.cookies).Body.String()
+	assertAccessiblePage(t, "history", page)
+	notice := flashText(t, page, "notice")
+	if !strings.Contains(notice, "Batch #"+id+" is not shown") || !strings.Contains(notice, "4096-byte history read budget") || !strings.Contains(html.UnescapeString(page), `href="/history?batch=`+id+`&collector=devices"`) {
+		t.Fatalf("list does not name and link the oversized batch: %q", notice)
+	}
+	if !strings.Contains(page, "after-the-fleet") {
+		t.Fatal("the other batches of the page are missing")
+	}
+
+	deepLink := authGet(t, f.server, "/history?batch="+id, f.cookies).Body.String()
+	assertAccessiblePage(t, "history", deepLink)
+	if strings.Contains(deepLink, "No changes match these filters") || strings.Contains(deepLink, "Older batches were not loaded") || strings.Contains(deepLink, "Open batch #") {
+		t.Fatal("deep link to an oversized batch shows the wrong explanation")
+	}
+	if !strings.Contains(deepLink, "Batch #"+id+" is not shown") || !strings.Contains(deepLink, "Narrow the filters, for example to one collector or resource") {
+		t.Fatal("deep link to an oversized batch does not explain how to see its changes")
+	}
+	narrowed := authGet(t, f.server, "/history?batch="+id+"&resource=fleet-07", f.cookies).Body.String()
+	if !strings.Contains(narrowed, `id="batch-`+id+`"`) || strings.Contains(narrowed, "is not shown") {
+		t.Fatal("narrowing the oversized batch does not show its changes")
 	}
 }
 

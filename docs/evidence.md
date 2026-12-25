@@ -61,7 +61,7 @@ The audit verifies the whole chain first, then exits with code 3 if the ledger e
 
 A checkpoint proves the head as it was when the checkpoint was sent. It cannot prove entries that were never checkpointed, and an attacker who holds both the master key and the signing key can still issue new checkpoints. It does make a truncated or rewritten tail detectable for anyone who kept an earlier checkpoint.
 
-The settings and the last checkpoint are stored in the existing `meta` table, so the feature adds no schema change. v0.20 releases ignore the repeat and the recorded delivery, and keep working with the rest after an image rollback; a checkpoint they send has the state `unknown` after the next upgrade. Releases before this feature ignore the setting and reject the `-min-sequence` and `-expect-head` flags; checkpoints that were already delivered remain valid and can still be checked against the public key.
+The settings and the last checkpoint are stored in the existing `meta` table, so the feature adds no schema change. v0.20 releases ignore the repeat and the recorded delivery, and keep working with the rest after an image rollback; a checkpoint they send has the state `unknown` after the next upgrade, and because its destination is not recorded either, choosing another destination does not send it again: the new destination receives the next checkpoint. Releases before this feature ignore the setting and reject the `-min-sequence` and `-expect-head` flags; checkpoints that were already delivered remain valid and can still be checked against the public key.
 
 ### Checkpoint state
 

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -342,5 +344,95 @@ func TestRetentionEscalatesOneOversizedBatchPerPass(t *testing.T) {
 	stats, err = st.CleanupWithOptions(ctx, options)
 	if err != nil || stats.EventBatchesDeleted != 1 || len(batchEventCounts(t, st)) != 0 {
 		t.Fatalf("second pass stats=%+v err=%v", stats, err)
+	}
+}
+
+// TestRetentionBudgetExpiringBeforeCommitIsAnOverrun lets each way a cleanup
+// transaction can fail happen at its commit. database/sql rolls a transaction
+// back when its context ends, so a commit just after that reports
+// sql.ErrTxDone. It is an overrun only when the budget ended the transaction:
+// a real commit error, also one that arrives after the budget, and the
+// caller's own cancellation must still fail the pass.
+func TestRetentionBudgetExpiringBeforeCommitIsAnOverrun(t *testing.T) {
+	st, original := retentionBatchFixture(t, 3)
+	errDiskFull := errors.New("database or disk is full (13)")
+	// rolledBackCommit deletes every batch, waits until the budget or the caller
+	// has ended the attempt and database/sql has rolled the transaction back, and
+	// only then commits. The transaction has its own context so that no
+	// statement can hit the budget first.
+	rolledBackCommit := func(ctx context.Context, db *sql.DB) error {
+		txCtx, end := context.WithCancel(context.Background())
+		defer end()
+		tx, err := db.BeginTx(txCtx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec("DELETE FROM event_batches"); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		end()
+		for !errors.Is(err, sql.ErrTxDone) {
+			_, err = tx.Exec("DELETE FROM event_batches")
+			time.Sleep(time.Millisecond)
+		}
+		return tx.Commit()
+	}
+	for _, test := range []struct {
+		name   string
+		budget time.Duration
+		// cancelled ends the caller's context while the transaction runs.
+		cancelled bool
+		commit    func(ctx context.Context, db *sql.DB) error
+		overrun   bool
+		want      error
+	}{
+		{name: "budget expires before the commit", budget: time.Millisecond, commit: rolledBackCommit, overrun: true},
+		{name: "caller is cancelled before the commit", budget: time.Hour, cancelled: true, commit: rolledBackCommit, want: context.Canceled},
+		{name: "commit fails after the budget", budget: time.Millisecond, commit: func(ctx context.Context, _ *sql.DB) error {
+			<-ctx.Done()
+			return errDiskFull
+		}, want: errDiskFull},
+		{name: "transaction ends within its budget", budget: time.Hour, commit: func(_ context.Context, db *sql.DB) error {
+			tx, err := db.Begin()
+			if err != nil {
+				return err
+			}
+			if err := tx.Rollback(); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}, want: sql.ErrTxDone},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var stats CleanupStats
+			phase := cleanupPhaseNamed(t, &stats, time.Now().Add(time.Hour), "event_batches")
+			var commitErr error
+			phase.exec = func(ctx context.Context, db *sql.DB, _ string, _ []any) (int64, error) {
+				if test.cancelled {
+					cancel()
+				}
+				commitErr = test.commit(ctx, db)
+				return 0, commitErr
+			}
+			budget := cleanupBudget{deadline: time.Now().Add(24 * time.Hour), transaction: test.budget, batchSize: defaultCleanupBatchSize}
+			outcome, err := st.runCleanupPhase(ctx, &stats, phase, &budget)
+			if test.overrun {
+				if !errors.Is(commitErr, sql.ErrTxDone) {
+					t.Fatalf("the commit after the budget returned %v, want sql.ErrTxDone", commitErr)
+				}
+				if err != nil || outcome != cleanupPhaseDeferred || len(stats.Overruns) != 1 || stats.Overruns[0] != (CleanupOverrun{Phase: "event_batches", Budget: test.budget}) {
+					t.Fatalf("outcome=%v err=%v overruns=%+v, want the phase deferred with one overrun", outcome, err, stats.Overruns)
+				}
+			} else if !errors.Is(err, test.want) || len(stats.Overruns) != 0 {
+				t.Fatalf("err=%v overruns=%+v, want the error %v and no overrun", err, stats.Overruns, test.want)
+			}
+			if remaining := batchEventCounts(t, st); len(remaining) != len(original) {
+				t.Fatalf("a transaction that did not commit left batches=%v, want %v", remaining, original)
+			}
+		})
 	}
 }

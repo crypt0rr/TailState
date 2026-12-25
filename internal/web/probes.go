@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -26,8 +27,19 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
+// monitoredStatus returns the stored status together with the poll results that
+// the engine could not store. Only the engine knows about those: a database
+// that rejects writes still holds the healthy state from before the fault.
+func (s *Server) monitoredStatus(ctx context.Context) (store.Status, error) {
+	status, err := s.store.Status(ctx)
+	if err == nil && s.engine != nil {
+		s.engine.AddUnstoredResults(&status)
+	}
+	return status, err
+}
+
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
-	status, err := s.store.Status(r.Context())
+	status, err := s.monitoredStatus(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "configured": false, "baseline": false})
 		return

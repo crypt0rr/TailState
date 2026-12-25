@@ -36,9 +36,7 @@ func (e *Engine) processDurableTriggers(ctx context.Context, client *tailscale.C
 		scopes = append(scopes, trigger.Collectors)
 	}
 	outcome := e.pollWithOutcomes(ctx, client, settings, unionScopes(scopes...), true, webhookTriggerIDs(triggers)...)
-	for _, claim := range triggers {
-		e.finishClaimedTriggers(ctx, []store.WebhookTrigger{claim}, outcome.succeeds(claim.Collectors), claim.Attempts)
-	}
+	e.finishPolledTriggers(ctx, triggers, outcome)
 	return true
 }
 
@@ -73,9 +71,7 @@ func (e *Engine) processFastTriggers(ctx context.Context, client *tailscale.Clie
 		return false
 	}
 	outcome := e.pollWithOutcomes(ctx, client, settings, unionScopes(scopes...), true, webhookTriggerIDs(claims)...)
-	for _, claim := range claims {
-		e.finishClaimedTriggers(ctx, []store.WebhookTrigger{claim}, outcome.succeeds(claim.Collectors), claim.Attempts)
-	}
+	e.finishPolledTriggers(ctx, claims, outcome)
 	return true
 }
 
@@ -108,10 +104,24 @@ func unionScopes(scopes ...[]string) []string {
 	return normalizeCollectors(union)
 }
 
+// finishPolledTriggers finishes each claim against only the collectors it
+// requested. While the database does not accept results, a retry of a trigger
+// waits at least as long as the collectors do, so it cannot poll them earlier.
+func (e *Engine) finishPolledTriggers(ctx context.Context, claims []store.WebhookTrigger, outcome pollOutcome) {
+	var minDelay time.Duration
+	if outcome.unstored {
+		minDelay = collectorRetryInterval
+	}
+	for _, claim := range claims {
+		e.finishClaimedTriggers(ctx, []store.WebhookTrigger{claim}, outcome.succeeds(claim.Collectors), claim.Attempts, minDelay)
+	}
+}
+
 // finishClaimedTriggers persists the result against the exact lease returned
 // by the claim operation. This fences a slow worker after its lease expires
-// and another worker starts a newer attempt for the same trigger.
-func (e *Engine) finishClaimedTriggers(ctx context.Context, claims []store.WebhookTrigger, success bool, attempts int) {
+// and another worker starts a newer attempt for the same trigger. A failed
+// trigger is retried with backoff, but not before minDelay when one is given.
+func (e *Engine) finishClaimedTriggers(ctx context.Context, claims []store.WebhookTrigger, success bool, attempts int, minDelay ...time.Duration) {
 	if len(claims) == 0 {
 		return
 	}
@@ -127,7 +137,11 @@ func (e *Engine) finishClaimedTriggers(ctx context.Context, claims []store.Webho
 	if attempts <= 0 {
 		attempts = 1
 	}
-	if err := e.store.RetryClaimedWebhookTriggers(bookkeepingCtx, claims, time.Now().Add(retryDelay(attempts)), "collector reconciliation failed"); err != nil {
+	delay := retryDelay(attempts)
+	if len(minDelay) > 0 {
+		delay = max(delay, minDelay[0])
+	}
+	if err := e.store.RetryClaimedWebhookTriggers(bookkeepingCtx, claims, time.Now().Add(delay), "collector reconciliation failed"); err != nil {
 		slog.Error("retry durable webhook triggers", "trigger_ids", ids, "error", err)
 	}
 }

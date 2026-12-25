@@ -23,6 +23,8 @@ type pollOutcome struct {
 	// interrupted marks a poll that shutdown stopped before every collector had
 	// answered. Nothing it collected is stored, so it reconciles no trigger.
 	interrupted bool
+	// unstored marks a poll whose results the database did not accept.
+	unstored bool
 }
 
 // succeeds reports whether a trigger that requested collectors is reconciled
@@ -86,7 +88,7 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 			break
 		}
 		if !force {
-			due, dueErr := e.store.CollectorDueWithError(ctx, settings.Generation, collector)
+			due, dueErr := e.collectorDue(ctx, settings.Generation, collector)
 			if dueErr != nil {
 				e.dueErrors.Add(1)
 				slog.Error("check collector schedule", "collector", collector, "error", dueErr)
@@ -176,15 +178,27 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 	options.Messages = messages
 	batch, err := e.store.ApplyBatchWithOptions(ctx, settings.Generation, results, messages.Digest, options, triggerIDs...)
 	if err != nil {
-		slog.Error("apply collected inventory", "error", err)
-		if retryErr := e.store.SetNextPollErr(ctx, settings.Generation, polled, time.Now().Add(collectorRetryInterval)); retryErr != nil {
-			slog.Error("schedule collector retry after apply failure", "error", retryErr)
-		}
 		for _, collector := range polled {
 			outcome.collectors[collector] = false
 		}
 		outcome.success = false
+		if ctx.Err() != nil {
+			// The shutdown stopped the write. The rolled-back results are
+			// polled again at the next start, as for an interrupted request.
+			slog.Info("poll interrupted by shutdown before its results were stored", "collectors", len(polled))
+			outcome.interrupted = true
+			return outcome
+		}
+		slog.Error("apply collected inventory", "error", err)
+		outcome.unstored = true
+		e.recordUnstoredResults(ctx, settings.Generation, results, err, messages)
+		if retryErr := e.setNextPoll(ctx, settings.Generation, polled, time.Now().Add(collectorRetryInterval)); retryErr != nil {
+			slog.Error("schedule collector retry after apply failure", "error", retryErr)
+		}
 		return outcome
+	}
+	if batch.Generation != 0 {
+		e.unstored.stored(polled)
 	}
 	if len(triggerIDs) > 0 && batch.Generation == 0 {
 		// Settings changed while the poll was running. Keep the durable
@@ -223,10 +237,10 @@ func (e *Engine) pollWithOutcomes(ctx context.Context, client *tailscale.Client,
 			inventoryCollectors = append(inventoryCollectors, result.Collector)
 		}
 	}
-	if err := e.store.SetNextPollErr(ctx, settings.Generation, deviceCollectors, time.Now().Add(settings.DeviceInterval)); err != nil {
+	if err := e.setNextPoll(ctx, settings.Generation, deviceCollectors, time.Now().Add(settings.DeviceInterval)); err != nil {
 		slog.Error("schedule device collector", "error", err)
 	}
-	if err := e.store.SetNextPollErr(ctx, settings.Generation, inventoryCollectors, time.Now().Add(settings.InventoryInterval)); err != nil {
+	if err := e.setNextPoll(ctx, settings.Generation, inventoryCollectors, time.Now().Add(settings.InventoryInterval)); err != nil {
 		slog.Error("schedule inventory collectors", "error", err)
 	}
 	e.scheduleCollectorRetries(ctx, settings, retryCollectors)

@@ -54,6 +54,9 @@ const (
 	healthUnsupported  = "unsupported"
 	healthMassRemoval  = "possible mass removal"
 	removalGuardPrefix = "possible mass removal guarded"
+	// unhealthyThreshold is the number of consecutive failures after which a
+	// collector is reported as unhealthy.
+	unhealthyThreshold = 3
 	// removalGuardMetaPrefix prefixes the meta key that records, per
 	// collector, the last successful poll before a mass-removal guard
 	// engaged. The guard delays removals by up to two polls, so removals
@@ -887,31 +890,122 @@ func (s *Store) RecordCollectorHealth(ctx context.Context, generation int64, fai
 	return nil
 }
 
+// UnstoredResultsError is the last error of a collector that answered, but
+// whose results could not be stored. It is also the reason in its notice.
+const UnstoredResultsError = "poll results could not be stored"
+
+// RecordUnstoredResults stores a failure for each collector whose results could
+// not be applied, and reports the collectors that reach the failure threshold.
+//
+// Unlike RecordCollectorHealth it commits the failures before the notice. The
+// database has just refused a batch: close to its size limit it can still take
+// an update of rows that exist, but not the notice, which would then undo the
+// failure count as well. A notice that cannot be queued leaves the collector
+// unmarked, so the next failure reports it.
+func (s *Store) RecordUnstoredResults(ctx context.Context, generation int64, collectors []string, messages notify.Context) (err error) {
+	defer func() { err = storageWriteError(err) }()
+	collectors = sortedUnique(collectors)
+	failures := make([]CollectorFailure, 0, len(collectors))
+	for _, collector := range collectors {
+		failures = append(failures, CollectorFailure{Collector: collector, Reason: UnstoredResultsError, Message: UnstoredResultsError})
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	active, err := generationActiveTx(ctx, tx, generation)
+	if err != nil || !active {
+		return err
+	}
+	if _, err := storeCollectorFailuresTx(ctx, tx, generation, failures, false); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return s.reportUnhealthyCollectors(ctx, generation, failures, messages)
+}
+
+// reportUnhealthyCollectors queues one grouped notice for the collectors that
+// have reached the failure threshold and are not reported yet, and marks them,
+// in one transaction. It leaves them unmarked while no destination is enabled.
+func (s *Store) reportUnhealthyCollectors(ctx context.Context, generation int64, failures []CollectorFailure, messages notify.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	active, err := generationActiveTx(ctx, tx, generation)
+	if err != nil || !active {
+		return err
+	}
+	notifiable, err := destinationEnabledTx(ctx, tx)
+	if err != nil || !notifiable {
+		return err
+	}
+	var reported []notify.CollectorHealth
+	for _, failure := range failures {
+		marked, err := tx.ExecContext(ctx, "UPDATE collector_state SET unhealthy_notified=1 WHERE generation=? AND collector=? AND unhealthy_notified=0 AND failure_count>=?", generation, failure.Collector, unhealthyThreshold)
+		if err != nil {
+			return err
+		}
+		changed, err := marked.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed == 1 {
+			reported = append(reported, notify.CollectorHealth{Collector: failure.Collector, Reason: failure.Reason})
+		}
+	}
+	if len(reported) == 0 {
+		return nil
+	}
+	now := time.Now()
+	if err := enqueueMessageTx(ctx, tx, messages.CollectorsUnhealthy(reported, now), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// generationActiveTx reports whether generation is still the monitored one.
+func generationActiveTx(ctx context.Context, tx *sql.Tx, generation int64) (bool, error) {
+	var active int64
+	if err := tx.QueryRowContext(ctx, "SELECT generation FROM settings WHERE id=1").Scan(&active); err != nil {
+		return false, err
+	}
+	return active == generation, nil
+}
+
 // recordCollectorFailuresTx stores each failure in tx and returns the
 // collectors to report: those at or past the failure threshold that have not
 // been reported yet, provided a destination is enabled. It writes nothing and
 // reports false when the monitoring generation is no longer the active one.
 func recordCollectorFailuresTx(ctx context.Context, tx *sql.Tx, generation int64, failures []CollectorFailure) ([]notify.CollectorHealth, bool, error) {
-	var activeGeneration int64
-	if err := tx.QueryRowContext(ctx, "SELECT generation FROM settings WHERE id=1").Scan(&activeGeneration); err != nil {
+	active, err := generationActiveTx(ctx, tx, generation)
+	if err != nil || !active {
 		return nil, false, err
-	}
-	if activeGeneration != generation {
-		return nil, false, nil
 	}
 	notifiable, err := destinationEnabledTx(ctx, tx)
 	if err != nil {
 		return nil, false, err
 	}
+	reported, err := storeCollectorFailuresTx(ctx, tx, generation, failures, notifiable)
+	return reported, err == nil, err
+}
+
+// storeCollectorFailuresTx counts each failure and, when report is set, marks
+// and returns the collectors that reach the failure threshold.
+func storeCollectorFailuresTx(ctx context.Context, tx *sql.Tx, generation int64, failures []CollectorFailure, report bool) ([]notify.CollectorHealth, error) {
 	var reported []notify.CollectorHealth
 	for _, failure := range failures {
 		var count, notified int
 		stateErr := tx.QueryRowContext(ctx, "SELECT failure_count,unhealthy_notified FROM collector_state WHERE generation=? AND collector=?", generation, failure.Collector).Scan(&count, &notified)
 		if stateErr != nil && !errors.Is(stateErr, sql.ErrNoRows) {
-			return nil, false, stateErr
+			return nil, stateErr
 		}
 		count++
-		if count >= 3 && notified == 0 && notifiable {
+		if count >= unhealthyThreshold && notified == 0 && report {
 			notified = 1
 			reported = append(reported, notify.CollectorHealth{Collector: failure.Collector, Reason: failure.Reason})
 		}
@@ -921,10 +1015,10 @@ func recordCollectorFailuresTx(ctx context.Context, tx *sql.Tx, generation int64
 		// unsupported response from a still-unsupported collector. Preserve the
 		// existing baseline: failures must not reset drift comparison state.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO collector_state(generation,collector,supported,baseline,last_error,failure_count,unhealthy_notified,partial,partial_error_count) VALUES(?,?,1,0,?,?,?,0,0) ON CONFLICT(generation,collector) DO UPDATE SET supported=1,last_error=excluded.last_error,failure_count=excluded.failure_count,unhealthy_notified=excluded.unhealthy_notified,partial=0,partial_error_count=0`, generation, failure.Collector, failure.Message, count, notified); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
-	return reported, true, nil
+	return reported, nil
 }
 
 // RecordCollectorFailure stores one failure of a collector and reports whether

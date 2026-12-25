@@ -171,7 +171,7 @@ func (e *Engine) serveElapsedPolls(ctx context.Context, client *tailscale.Client
 // must wake the scheduler even when the inventory interval is several hours.
 func (e *Engine) pollTimerDelay(ctx context.Context, generation int64, collectors []string, base time.Duration, successful bool) time.Duration {
 	delay := nextPollDelay(base, successful)
-	deadline, found, err := e.store.EarliestCollectorDue(ctx, generation, collectors)
+	deadline, found, err := e.earliestCollectorDue(ctx, generation, collectors)
 	if err != nil {
 		slog.Error("read collector next poll deadline", "error", err)
 		return delay
@@ -223,7 +223,7 @@ func (e *Engine) scheduleCollectorRetries(ctx context.Context, settings store.Se
 			interval = settings.DeviceInterval
 		}
 		next := now.Add(collectorRetryDelay(failures[collector], interval))
-		if err := e.store.SetNextPollErr(ctx, settings.Generation, []string{collector}, next); err != nil {
+		if err := e.setNextPoll(ctx, settings.Generation, []string{collector}, next); err != nil {
 			slog.Error("schedule collector retry", "collector", collector, "error", err)
 		}
 	}

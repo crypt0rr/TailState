@@ -43,7 +43,7 @@ resource, or user appears in a label.
 
 | Area | Metrics | Meaning |
 | --- | --- | --- |
-| Readiness | `tailstate_ready`, `tailstate_baseline_degraded` | Setup and baseline complete; baseline ready but at least one collector degraded (see [Health and readiness](operations.md#health-and-readiness)) |
+| Readiness | `tailstate_ready`, `tailstate_baseline_degraded` | Setup and baseline complete; baseline ready but at least one collector degraded or poll results not stored (see [Health and readiness](operations.md#health-and-readiness)) |
 | Notification state | `tailstate_notification_state{state="unconfigured\|no_destinations\|paused\|active"}` | Exactly one state is `1` |
 | | `tailstate_notifications_paused` | `1` when a configured installation has no destination or every destination is disabled |
 | | `tailstate_notification_destinations`, `tailstate_notification_destinations_enabled` | Notification destination totals and enabled counts |
@@ -54,6 +54,7 @@ resource, or user appears in a label.
 | | `tailstate_outbox_delivery_duration_seconds` | Histogram of delivery attempt duration |
 | Collector health | `tailstate_collector_supported`, `tailstate_collector_baseline`, `tailstate_collector_partial`, `tailstate_collector_partial_errors`, `tailstate_collector_failures`, `tailstate_collector_poll_duration_seconds`, `tailstate_collector_last_success_timestamp_seconds`, `tailstate_collector_next_poll_timestamp_seconds` (all `{collector=...}`) | Per-collector support, baseline, partial-result state, partial error count, consecutive failures, last poll duration, last success, and next poll time |
 | | `tailstate_collector_due_errors_total` | The scheduler's total database-error counter while selecting due collectors |
+| | `tailstate_poll_apply_failures_total` | Polls whose results could not be stored in the database since the process started (see [When poll results cannot be stored](operations.md#when-poll-results-cannot-be-stored)) |
 | | `tailstate_resources{collector=...}` | Resources in the current baseline |
 | Webhooks | `tailstate_webhook_triggers_pending`, `tailstate_webhook_triggers_processing`, `tailstate_webhook_triggers_dead` | Verified webhook triggers waiting, being reconciled, or past their retry window |
 | | `tailstate_webhook_trigger_oldest_pending_age_seconds` | Age of the oldest verified webhook trigger that is waiting or in flight (being reconciled); `0` when there is none. As above, the age keeps rising while a reconciliation runs. |
@@ -88,6 +89,7 @@ validated in CI with `promtool check rules` and `promtool test rules`:
 | `TailStateNotReady`, `TailStateBaselineDegraded` | Setup or the first baseline is incomplete, or readiness is degraded |
 | `TailStateCollectorFailing` | A supported collector has failed three or more consecutive polls |
 | `TailStateCollectorPollOverdue`, `TailStateSchedulerDatabaseErrors` | The scheduler is behind or cannot read due collectors |
+| `TailStatePollResultsNotStored` | Poll results could not be stored at least three times in 15 minutes, for example because the volume is full |
 | `TailStateWebhookTriggersDead` | Webhook triggers exhausted their retry window |
 | `TailStateWebhookTriggersLagging` | The oldest webhook trigger, waiting or in flight, was received over an hour ago |
 | `TailStateAttributionLookupsFailing` | Audit log lookups keep failing, so changes show "actor unknown" in History and digests say "Attribution unavailable" |

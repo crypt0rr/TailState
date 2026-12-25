@@ -350,3 +350,73 @@ func TestBatchCommitsHealthNoticeWithItsFlag(t *testing.T) {
 		})
 	}
 }
+
+// TestRecordUnstoredResultsKeepsCountWithoutNotice covers a database that takes
+// the small update of a failure count but not the notice due with it. The count
+// must be stored on its own, and the notice must follow once it can be queued
+// and a destination is enabled.
+func TestRecordUnstoredResultsKeepsCountWithoutNotice(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	generation, err := st.SaveSettings(ctx, settings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := notify.Context{Label: "lab", Tailnet: "-"}
+	record := func() error {
+		return st.RecordUnstoredResults(ctx, generation, []string{"users", "devices"}, messages)
+	}
+	failures := func(want int) {
+		t.Helper()
+		counts, err := st.CollectorFailureCounts(ctx, generation, []string{"devices", "users"})
+		if err != nil || counts["devices"] != want || counts["users"] != want {
+			t.Fatalf("failure counts=%v err=%v, want %d each", counts, err, want)
+		}
+	}
+	for range 2 {
+		if err := record(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	accept := refuseOutbox(t, st)
+	if err := record(); err == nil {
+		t.Fatal("a refused notice was not reported")
+	}
+	failures(3)
+	accept()
+
+	destinations, err := st.ListDestinations(ctx)
+	if err != nil || len(destinations) != 1 {
+		t.Fatalf("destinations=%d err=%v", len(destinations), err)
+	}
+	if err := st.SetDestinationEnabled(ctx, destinations[0].ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := record(); err != nil {
+		t.Fatal(err)
+	}
+	failures(4)
+	if unhealthy, err := st.CollectorWasUnhealthyWithError(ctx, generation, "users"); err != nil || unhealthy {
+		t.Fatalf("a notice that nobody could receive was marked as sent: %v (%v)", unhealthy, err)
+	}
+	if err := st.SetDestinationEnabled(ctx, destinations[0].ID, true); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := record(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notices, _ := queuedNotices(t, st, 0)
+	if len(notices) != 1 || !strings.Contains(notices[0], "`devices`: "+UnstoredResultsError) || !strings.Contains(notices[0], "`users`: "+UnstoredResultsError) {
+		t.Fatalf("queued %q, want one notice naming both collectors", notices)
+	}
+
+	// A batch that settings of another tailnet overtook counts nowhere.
+	if err := st.RecordUnstoredResults(ctx, generation+1, []string{"dns"}, messages); err != nil {
+		t.Fatal(err)
+	}
+	if counts, err := st.CollectorFailureCounts(ctx, generation+1, []string{"dns"}); err != nil || len(counts) != 0 {
+		t.Fatalf("an inactive generation stored %v (%v)", counts, err)
+	}
+}

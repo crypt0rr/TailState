@@ -174,7 +174,7 @@ func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
 	if !s.apiAuthorize(w, r, store.ScopeStatusRead) {
 		return
 	}
-	status, err := s.store.Status(r.Context())
+	status, err := s.monitoredStatus(r.Context())
 	if err != nil {
 		slog.Error("load status for API", "error", err)
 		apiError(w, http.StatusServiceUnavailable, "unavailable", "Status is temporarily unavailable.")

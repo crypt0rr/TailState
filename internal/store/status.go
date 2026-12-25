@@ -451,7 +451,7 @@ func (s *Store) RecordCollectorPoll(ctx context.Context, generation int64, colle
 
 const (
 	// Cleanup batches are deliberately small because SQLite has one writer in
-	// the service. Each statement below is one autocommit transaction, so a
+	// the service. Each statement below runs in its own transaction, so a
 	// large backlog cannot hold the writer for longer than one bounded batch.
 	defaultCleanupBatchSize         = 128
 	defaultCleanupTransactionBudget = 250 * time.Millisecond
@@ -887,30 +887,49 @@ func (s *Store) cleanupTransaction(ctx context.Context, stats *CleanupStats, pha
 	batchCtx, cancel := context.WithTimeout(ctx, transactionBudget)
 	defer cancel()
 	stats.Transactions++
-	if phase.exec != nil {
-		changed, err := phase.exec(batchCtx, s.db, phase.query, args)
-		if errors.Is(err, sql.ErrTxDone) && batchCtx.Err() != nil {
-			// database/sql rolls a transaction back once its context ends, and a
-			// Commit just after that reports ErrTxDone. Report why the context
-			// ended instead, so that an expired budget is an overrun. Any other
-			// commit error is a real failure, even after the budget.
-			err = batchCtx.Err()
-		}
-		if err != nil {
-			return 0, fmt.Errorf("cleanup %s: %w", phase.name, err)
-		}
-		return changed, nil
+	run := phase.exec
+	if run == nil {
+		run = runCleanupStatement
 	}
-	result, err := s.db.ExecContext(batchCtx, phase.query, args...)
+	changed, err := run(batchCtx, s.db, phase.query, args)
+	if errors.Is(err, sql.ErrTxDone) && batchCtx.Err() != nil {
+		// database/sql rolls a transaction back once its context ends, and a
+		// Commit just after that reports ErrTxDone. Report why the context
+		// ended instead, so that an expired budget is an overrun. Any other
+		// commit error is a real failure, even after the budget.
+		err = batchCtx.Err()
+	}
 	if err != nil {
 		return 0, fmt.Errorf("cleanup %s: %w", phase.name, err)
 	}
+	if changed > 0 && phase.add != nil {
+		phase.add(changed)
+	}
+	return changed, nil
+}
+
+// runCleanupStatement runs query as one transaction and returns the number of
+// rows it changed. The commit is explicit because the driver reports a statement
+// in autocommit mode as interrupted when its context ends during the commit,
+// although the commit stands. On a host with a slow disk such rows would count
+// as an overrun, and the selection would shrink although a smaller one does not
+// commit any faster.
+func runCleanupStatement(ctx context.Context, db *sql.DB, query string, args []any) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
 	changed, err := result.RowsAffected()
 	if err != nil {
-		return 0, fmt.Errorf("cleanup %s rows affected: %w", phase.name, err)
+		return 0, err
 	}
-	if changed > 0 {
-		phase.add(changed)
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return changed, nil
 }

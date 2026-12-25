@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"modernc.org/sqlite"
+
 	"github.com/crypt0rr/tailstate/internal/model"
 	"github.com/crypt0rr/tailstate/internal/notify"
 )
@@ -613,6 +615,59 @@ func TestRetentionBudgetExpiringBeforeCommitIsAnOverrun(t *testing.T) {
 			}
 			if remaining := batchEventCounts(t, st); len(remaining) != len(original) {
 				t.Fatalf("a transaction that did not commit left batches=%v, want %v", remaining, original)
+			}
+		})
+	}
+}
+
+// TestRetentionCommitThatOutlastsItsBudgetCounts ends the context of a cleanup
+// transaction while its commit is running, as a budget does on a host with a
+// slow disk. The commit stands, so its rows must count as removed: reported as
+// an overrun, they would halve the selection of that table in every pass.
+func TestRetentionCommitThatOutlastsItsBudgetCounts(t *testing.T) {
+	for _, name := range []string{"sessions", "event_batches"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			st := testStore(t)
+			insertExpiredBacklog(t, st, 10, 1)
+			expired := formatTimestamp(time.Now().UTC().Add(-time.Hour))
+			if _, err := st.db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10) INSERT INTO sessions(token_hash,csrf_hash,expires_at,created_at) SELECT 'expired-'||i,'csrf',?,? FROM n`, expired, expired); err != nil {
+				t.Fatal(err)
+			}
+			conn, err := st.db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = conn.Raw(func(driverConn any) error {
+				driverConn.(sqlite.HookRegisterer).RegisterCommitHook(func() int32 {
+					cancel()
+					// Give the driver time to notice that the context has ended.
+					time.Sleep(50 * time.Millisecond)
+					return 0
+				})
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var stats CleanupStats
+			phase := cleanupPhaseNamed(t, &stats, time.Now(), name)
+			if _, err := st.cleanupTransaction(ctx, &stats, phase, 4, time.Hour); err != nil {
+				t.Fatalf("a transaction that committed was reported as failed: %v", err)
+			}
+			if ctx.Err() == nil {
+				t.Fatal("the context did not end during the commit")
+			}
+			var left int
+			if err := st.readDB().QueryRow("SELECT COUNT(*) FROM " + name).Scan(&left); err != nil {
+				t.Fatal(err)
+			}
+			if removed := stats.SessionsDeleted + stats.EventBatchesDeleted; left != 6 || removed != 4 {
+				t.Fatalf("%d rows left and %d counted as removed, want 6 and 4", left, removed)
 			}
 		})
 	}

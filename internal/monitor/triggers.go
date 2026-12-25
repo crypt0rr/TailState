@@ -35,7 +35,17 @@ func (e *Engine) processDurableTriggers(ctx context.Context, client *tailscale.C
 	for _, trigger := range triggers {
 		scopes = append(scopes, trigger.Collectors)
 	}
-	outcome := e.pollWithOutcomes(ctx, client, settings, unionScopes(scopes...), true, webhookTriggerIDs(triggers)...)
+	collectors := unionScopes(scopes...)
+	if e.awaitsStoredPoll(ctx, settings.Generation, collectors) {
+		// The results of these collectors were refused moments ago and their own
+		// retry is coming. Polling them once more in between would only add
+		// requests, so the triggers wait for a later turn.
+		for _, claim := range triggers {
+			e.finishClaimedTriggers(ctx, []store.WebhookTrigger{claim}, false, claim.Attempts, collectorRetryInterval)
+		}
+		return true
+	}
+	outcome := e.pollWithOutcomes(ctx, client, settings, collectors, true, webhookTriggerIDs(triggers)...)
 	e.finishPolledTriggers(ctx, triggers, outcome)
 	return true
 }

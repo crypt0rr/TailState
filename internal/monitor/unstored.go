@@ -117,6 +117,19 @@ func (u *unstoredState) deadline(generation int64, collector string) (time.Time,
 	return held.at, true
 }
 
+// unstoredAll reports whether the last results of every collector are missing
+// from the database.
+func (u *unstoredState) unstoredAll(collectors []string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, collector := range collectors {
+		if _, found := u.polls[collector]; !found {
+			return false
+		}
+	}
+	return true
+}
+
 // PollApplyFailures counts the polls whose results could not be stored.
 func (e *Engine) PollApplyFailures() uint64 {
 	e.unstored.mu.Lock()
@@ -209,6 +222,16 @@ func (e *Engine) collectorDue(ctx context.Context, generation int64, collector s
 		return !deadline.After(time.Now()), nil
 	}
 	return e.store.CollectorDueWithError(ctx, generation, collector)
+}
+
+// awaitsStoredPoll reports whether the last results of all these collectors
+// could not be stored and none of them is due for its retry yet.
+func (e *Engine) awaitsStoredPoll(ctx context.Context, generation int64, collectors []string) bool {
+	if !e.unstored.unstoredAll(collectors) {
+		return false
+	}
+	deadline, found, err := e.earliestCollectorDue(ctx, generation, collectors)
+	return err == nil && found && deadline.After(time.Now())
 }
 
 // earliestCollectorDue is store.EarliestCollectorDue with held deadlines

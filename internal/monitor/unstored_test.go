@@ -405,3 +405,42 @@ func TestStorageFaultStaysVisibleWhileTailscaleFails(t *testing.T) {
 		})
 	}
 }
+
+// TestPendingTriggerAddsNoPollsDuringStorageFault keeps a webhook trigger queued
+// while the database refuses results but still accepts the state of the trigger
+// and of the collectors. The trigger's retries and those of its collector run on
+// separate schedules, and must not add up to more than one poll per retry
+// interval. The trigger is completed after the fault.
+func TestPendingTriggerAddsNoPollsDuringStorageFault(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := newVirtualTailnet(t)
+		st, _, db := hourlyStore(t)
+		engine := api.engine(st)
+		runScheduler(t, engine)
+		wait(10 * time.Minute)
+		accept := refuseWrites(t, db, "events")
+		api.set(func(a *virtualTailnet) { a.username = "bob" })
+		hash := strings.Repeat("a", 64)
+		trigger, created, err := st.RecordWebhookTrigger(t.Context(), hash, nil, []string{"users"})
+		if err != nil || !created {
+			t.Fatalf("record trigger: created=%v err=%v", created, err)
+		}
+		engine.Trigger(ReconcileRequest{Collectors: []string{"users"}, TriggerID: trigger.ID})
+		wait(20 * time.Minute)
+		polls := api.seen("tailnet/-/users")[1:]
+		if len(polls) < 30 {
+			t.Fatalf("users were polled %d times in 20 minutes, want a retry every %s", len(polls), collectorRetryInterval)
+		}
+		for i := 1; i < len(polls); i++ {
+			if gap := polls[i] - polls[i-1]; gap < collectorRetryInterval {
+				t.Fatalf("polls at %v are %s apart, want at least %s", polls, gap, collectorRetryInterval)
+			}
+		}
+
+		accept()
+		wait(90 * time.Minute)
+		if trigger, _, err = st.RecordWebhookTrigger(t.Context(), hash, nil, nil); err != nil || trigger.Status != "processed" {
+			t.Fatalf("trigger after the fault: %+v err=%v", trigger, err)
+		}
+	})
+}

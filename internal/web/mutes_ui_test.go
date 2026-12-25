@@ -142,10 +142,12 @@ func TestMutePreviewMessage(t *testing.T) {
 		want    string
 	}{
 		{store.MutePreview{Incomplete: true}, "History could not be read in time, so its effect on recorded changes is not known."},
+		// The changes with unknown tags are among the examined ones.
+		{store.MutePreview{Examined: 2, Unknown: 2}, "It matches none of the 2 changes in History. If you expected a match, check its value. The tags of 2 changes are not known."},
 		{store.MutePreview{Examined: 4, PartlyMuted: 2, PartlyMutedSeverity: model.SeverityHigh}, "It would have fully muted none of the 4 changes in History, but 2 changes would have been notified without some fields (highest severity: high)."},
 		{
 			store.MutePreview{Examined: 1000, Muted: 1000, MutedSeverity: model.SeverityMedium, PartlyMuted: 1000, PartlyMutedSeverity: model.SeverityMedium, AlreadyMuted: 1000, Unknown: 1000, Approximate: true, Incomplete: true},
-			"It would have muted 1000 of the newest 1000 changes in History (highest severity: medium). In addition, 1000 changes would have been notified without some fields (highest severity: medium). Other rules had already muted 1000 of these. The tags of 1000 more changes are not known. Approximate: device_details changes are matched by each device's current tags. Older changes were not checked.",
+			"It would have muted 1000 of the newest 1000 changes in History (highest severity: medium). In addition, 1000 changes would have been notified without some fields (highest severity: medium). Of these, 1000 had already been muted. The tags of 1000 changes are not known. Approximate: device_details changes are matched by each device's current tags. Older changes were not checked.",
 		},
 	} {
 		got := mutePreviewMessage(test.preview)

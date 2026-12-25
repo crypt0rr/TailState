@@ -24,8 +24,8 @@ type MutePreview struct {
 	// MutedSeverity and PartlyMutedSeverity are the highest severity among
 	// the changes of each group, or empty for an empty group.
 	MutedSeverity, PartlyMutedSeverity model.Severity
-	// AlreadyMuted counts the matched changes that were recorded as muted by
-	// another rule.
+	// AlreadyMuted counts the matched changes that were recorded as muted, by
+	// another rule or by this one if it was removed and added again.
 	AlreadyMuted int
 	// Unknown counts the changes a tag rule could not be checked against,
 	// because History holds only a truncation marker for them or the device

@@ -100,10 +100,10 @@ func mutePreviewMessage(preview store.MutePreview) string {
 		parts = append(parts, fmt.Sprintf("It matches none of the %s. If you expected a match, check its value.", examined))
 	}
 	if preview.AlreadyMuted > 0 {
-		parts = append(parts, fmt.Sprintf("Other rules had already muted %d of these.", preview.AlreadyMuted))
+		parts = append(parts, fmt.Sprintf("Of these, %d had already been muted.", preview.AlreadyMuted))
 	}
 	if preview.Unknown > 0 {
-		parts = append(parts, fmt.Sprintf("The tags of %s are not known.", countOf(preview.Unknown, "more change")))
+		parts = append(parts, fmt.Sprintf("The tags of %s are not known.", countOf(preview.Unknown, "change")))
 	}
 	if preview.Approximate {
 		parts = append(parts, "Approximate: device_details changes are matched by each device's current tags.")

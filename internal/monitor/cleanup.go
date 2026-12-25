@@ -48,18 +48,26 @@ type cleanupBackoff struct {
 	failures int
 }
 
-// errCleanupOverrun marks a pass in which a transaction overran its budget.
-// It is scheduled like a failure but is not recorded as one.
+// errCleanupOverrun marks a pass that is stuck on a transaction that overran its
+// budget. It is scheduled like a failure but is not recorded as one.
 var errCleanupOverrun = errors.New("retention transaction exceeded its budget")
 
 // overran schedules the next pass after a pass that overran a transaction
-// budget. The next pass selects fewer rows, so it usually ends the overruns and
-// with them the backoff. A single batch that needs more than the pass budget
-// keeps overrunning, and retrying it every continuation interval would hold the
-// writer for the whole pass budget each second; the backoff spaces those
-// attempts out.
-func (b *cleanupBackoff) overran() time.Duration {
-	return b.next(true, errCleanupOverrun)
+// budget. While passes still remove rows they continue as usual: the next one
+// selects fewer rows, or removes the next batch that needs the escalated retry,
+// and spacing those passes out would let expired rows arrive faster than they
+// leave. The backoff applies when a pass removed nothing, and when a batch did
+// not fit the escalated retry either. Retrying such a batch every continuation
+// interval would hold the writer for the whole pass budget each second.
+func (b *cleanupBackoff) overran(stats store.CleanupStats) time.Duration {
+	stuck := stats.TotalRowsChanged() == 0
+	for _, overrun := range stats.Overruns {
+		stuck = stuck || overrun.Escalated
+	}
+	if stuck {
+		return b.next(true, errCleanupOverrun)
+	}
+	return b.next(stats.Remaining, nil)
 }
 
 func (b *cleanupBackoff) next(remaining bool, err error) time.Duration {
@@ -126,7 +134,7 @@ func (e *Engine) cleanupPass(ctx context.Context, options store.CleanupOptions, 
 	}
 	slog.Info("retention cleanup completed", "duration_ms", stats.Duration.Milliseconds(), "transactions", stats.Transactions, "sessions_deleted", stats.SessionsDeleted, "auth_tokens_deleted", stats.AuthTokensDeleted, "meta_deleted", stats.MetaDeleted, "outbox_dead_lettered", stats.OutboxDeadLettered, "webhook_dead_lettered", stats.WebhookDeadLettered, "events_deleted", stats.EventsDeleted, "event_batches_deleted", stats.EventBatchesDeleted, "event_batch_triggers_deleted", stats.EventBatchTriggersDeleted, "webhook_triggers_deleted", stats.WebhookTriggersDeleted, "delivered_outbox_deleted", stats.DeliveredOutboxDeleted, "dead_outbox_deleted", stats.DeadOutboxDeleted, "admin_audit_deleted", stats.AdminAuditDeleted, "api_tokens_deleted", stats.APITokensDeleted, "remaining", stats.Remaining, "pages_released", stats.PagesReleased, "wal_checkpointed", stats.WALCheckpointed)
 	if len(stats.Overruns) > 0 {
-		return backoff.overran()
+		return backoff.overran(stats)
 	}
 	return backoff.next(stats.Remaining, nil)
 }

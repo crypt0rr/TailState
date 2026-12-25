@@ -13,10 +13,17 @@ rollback requires restoring the backup taken before the upgrade. See
 
 ## [Unreleased]
 
+### Added
+- Ledger checkpoints now report one state (`off`, `none_sent`, `pending`, `delivered`, `failed`, `destination_unavailable`, `integrity_error`, or `unknown`) as `tailstate_evidence_checkpoint_state`, with the time and sequence of the last delivered checkpoint. `tailstate doctor`, the Settings diagnostics, and `tailstate evidence checkpoint` report the same state; `doctor` exits with code 3 on an integrity error (#417).
+- Example alert rules for a checkpoint destination that is disabled or removed, a ledger that no longer holds the last checkpointed entry, and no delivered checkpoint for 14 days (#417).
+- `tailstate evidence checkpoint -repeat-days N` sends the last checkpoint again, with a new recorded time and signature, when the ledger has not moved for N days, so silence from an idle ledger means something. It is off by default (#417).
+- Settings marks the notification destination that receives ledger checkpoints, and warns before and after you disable or remove it (#417).
+
 ### Changed
 - After saving monitoring settings, the Status page names the settings that changed and says when the webhook secret was removed. Secret values are never shown (#399).
 - Signed-in administrators who open a TailState link from another website, such as a web chat, now reach Status, History, or Settings without signing in again. Without a session, the login form appears after at most one automatic reload. The session cookie stays `SameSite=Strict` (#419).
 - `/api/v1/history`, `/api/v1/evidence`, and the History evidence download refuse an invalid `from`, `to`, `severity`, `batch`, `cursor`, `after`, or `limit` value with `400` and name the parameter, instead of ignoring it. A query string that cannot be decoded, such as one with a bare `%` or `;` in a value, is refused too. Evidence also refuses `after`, which it never applied. The History page ignores such a value and says so. A `limit` above 100 is still reduced to 100 (#410).
+- Choosing another ledger checkpoint destination and turning checkpoints off with `-clear` are now recorded in the administrative audit trail, with `command-line` as the actor. Other commands are still not recorded (#417).
 
 ### Fixed
 - Keep "Remove the configured webhook secret" ticked after a refused or failed settings save, so a retry with the right password removes the secret (#399).
@@ -25,6 +32,8 @@ rollback requires restoring the backup taken before the upgrade. See
 - Evidence packs verify again when a changed or removed resource had a previous snapshot that was already truncated. History and packs report the original size and hash, also for rows already stored; export a pack that failed for this reason again (#401).
 - `tailstate evidence audit` no longer reports a false digest mismatch when retention removes a batch while the audit reads it (#402).
 - An end date of `9999-12-31` means no end date in History, the API, and evidence packs, instead of matching nothing (#410).
+- A ledger checkpoint whose notification was dead-lettered, or that went to a destination you have since replaced, is sent again at the next six-hour interval even when the ledger has not moved. A delivered checkpoint is still not sent twice unless you turn on the repeat. A checkpoint sent by 0.20.x does not record its destination or delivery, so it is not sent again (#403).
+- `tailstate evidence checkpoint` shows whether the last checkpoint is pending, delivered, failed, or unknown, instead of only that it was queued (#403).
 
 ## [0.20.5] - 2026-12-25
 

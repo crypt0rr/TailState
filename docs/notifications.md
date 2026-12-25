@@ -496,6 +496,17 @@ Predictable noise is reduced in the digest without losing the audit trail:
   change whose fields are only partly muted is notified with its remaining
   fields. Rules apply to batches recorded after they are added; at most 200
   rules are kept.
+- **Mute preview:** after you add a rule, Settings shows how many of the
+  recorded changes in History it would have muted, how many would have been
+  notified without some of their fields, and the highest severity in each
+  group, so a rule that hides something important or matches nothing is
+  noticed at once. The preview uses the same evaluation as new changes and
+  looks at the new rule alone. It covers the newest 1,000 changes and reads for
+  at most two seconds; when older changes were not checked, the message says
+  so. For a tag rule, `device_details` changes are matched by each device's
+  current tags, because History does not record the tags it had at the time,
+  so the counts are marked approximate, and changes whose tags are not known
+  are counted separately. A preview that fails does not affect the saved rule.
 - **Fleet summarisation:** when the same field transition (for example
   `updateAvailable` false→true) affects at least 5 resources of a collector in
   one batch, the digest shows one line such as "143 devices: `updateAvailable`

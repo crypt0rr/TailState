@@ -13,6 +13,11 @@ rollback requires restoring the backup taken before the upgrade. See
 
 ## [Unreleased]
 
+## [0.20.5] - 2026-12-25
+
+- **Schema:** 17 (unchanged)
+- **Rollback:** image-only rollback to 0.20.4 is safe for the database and reintroduces the defects and vulnerabilities fixed in this release.
+
 ### Changed
 - Update Shoutrrr to v0.25.1. Matrix sends join each configured room before posting, and Teams workflow URLs must include a signature. Re-test affected destinations after upgrading (#369).
 
@@ -31,6 +36,7 @@ rollback requires restoring the backup taken before the upgrade. See
 - Update SQLite to v1.63.0 without changing the database schema (#378).
 - Refresh the pinned builder, base, and proxy image digests (#362).
 - Update the SBOM and image scan actions (#376, #377).
+- Update the pinned BuildKit builder, the Hadolint and Prometheus images, and the vulnerability scanner used in CI (#384, #388, #390, #391).
 
 ## [0.20.4] - 2026-11-28
 

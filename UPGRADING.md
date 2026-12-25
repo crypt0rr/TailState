@@ -55,6 +55,36 @@ migration without performing it.
   Changes recorded by the newer release after the upgrade are lost; export
   evidence packs first if you need them.
 
+## Upgrading to 0.20.5
+
+The database stays at schema 17. This release updates Shoutrrr from v0.23.0
+to v0.25.1, which is stricter about three kinds of notification destination.
+TailState does not rewrite stored URLs, so check these before upgrading and
+use **Send test** for every enabled destination in Settings afterwards:
+
+- **Microsoft Teams:** the workflow URL must include a non-empty `sig` query
+  parameter. A stored URL without one is rejected, and nothing is delivered to
+  that destination until you correct it. Copy the signed URL from a workflow
+  trigger that accepts requests without sign-in.
+- **Matrix:** every send joins each configured room before it posts, also when
+  the URL names a room ID. The account must be able to join the room. A
+  destination without configured rooms fails if the account has joined none.
+- **Teams and Notifiarr:** an unknown query key in the URL is an error. Remove
+  misspelled or unsupported options.
+
+See [notification URL validation](docs/notifications.md#url-validation) for
+the complete rules.
+
+False collector failures that 0.19.2 to 0.20.4 stored during a restart are not
+removed by the upgrade. They clear on the next successful poll, or within six
+hours for a collector that your plan or OAuth scopes do not support. **Reconcile
+now** on the Status page clears them at once.
+
+WeCom digests that were dead-lettered because of their size can be sent again
+with **Retry dead letters** on the Status page, while they are still retained.
+
+Rolling back to 0.20.4 needs no database restore.
+
 ## Upgrading to 0.20.2
 
 The database stays at schema 17. Shoutrrr v0.23.0 tightens notification URL

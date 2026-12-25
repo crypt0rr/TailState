@@ -18,7 +18,7 @@ func TestCleanupWithOptionsBatchesAndResumes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	stats, err := st.CleanupWithOptions(ctx, CleanupOptions{Retention: 24 * time.Hour, BatchSize: 7, PassBudget: 2 * time.Second})
+	stats, err := st.CleanupWithOptions(ctx, CleanupOptions{Retention: 24 * time.Hour, BatchSize: 7, TransactionBudget: time.Minute, PassBudget: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestCleanupWithOptionsBatchesAndResumes(t *testing.T) {
 	if err != nil || !stats.Remaining || stats.SessionsDeleted != 0 {
 		t.Fatalf("budgeted cleanup stats=%+v err=%v", stats, err)
 	}
-	stats, err = st.CleanupWithOptions(ctx, CleanupOptions{Retention: 24 * time.Hour, BatchSize: 2, PassBudget: time.Second})
+	stats, err = st.CleanupWithOptions(ctx, CleanupOptions{Retention: 24 * time.Hour, BatchSize: 2, TransactionBudget: time.Minute, PassBudget: time.Hour})
 	if err != nil || stats.Remaining || stats.SessionsDeleted != 4 {
 		t.Fatalf("resumed cleanup stats=%+v err=%v", stats, err)
 	}

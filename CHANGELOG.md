@@ -18,12 +18,15 @@ rollback requires restoring the backup taken before the upgrade. See
 - Example alert rules for a checkpoint destination that is disabled or removed, a ledger that no longer holds the last checkpointed entry, and no delivered checkpoint for 14 days (#417).
 - `tailstate evidence checkpoint -repeat-days N` sends the last checkpoint again, with a new recorded time and signature, when the ledger has not moved for N days, so silence from an idle ledger means something. It is off by default (#417).
 - Settings marks the notification destination that receives ledger checkpoints, and warns before and after you disable or remove it (#417).
+- After you add a mute rule, Settings shows how many recent changes in History it would have muted, how many would have lost only some fields, and the highest severity among them. A rule that matches nothing says so (#415).
+- TailState checks the stored URL of every enabled notification destination at startup, in `doctor`, and on the Settings page, and names each destination whose URL this release does not accept or cannot decrypt. The URL is never shown. Notifications for a rejected URL keep waiting and are delivered after you correct it, within the 24-hour retry window (#418).
 
 ### Changed
 - After saving monitoring settings, the Status page names the settings that changed and says when the webhook secret was removed. Secret values are never shown (#399).
 - Signed-in administrators who open a TailState link from another website, such as a web chat, now reach Status, History, or Settings without signing in again. Without a session, the login form appears after at most one automatic reload. The session cookie stays `SameSite=Strict` (#419).
 - `/api/v1/history`, `/api/v1/evidence`, and the History evidence download refuse an invalid `from`, `to`, `severity`, `batch`, `cursor`, `after`, or `limit` value with `400` and name the parameter, instead of ignoring it. A query string that cannot be decoded, such as one with a bare `%` or `;` in a value, is refused too. Evidence also refuses `after`, which it never applied. The History page ignores such a value and says so. A `limit` above 100 is still reduced to 100 (#410).
 - Choosing another ledger checkpoint destination and turning checkpoints off with `-clear` are now recorded in the administrative audit trail, with `command-line` as the actor. Other commands are still not recorded (#417).
+- Tag mute rules now also mute posture changes of devices that carry the tag, so existing tag rules can mute more than before. Device share changes and changes to a device's own tags still notify (#408).
 
 ### Fixed
 - Keep "Remove the configured webhook secret" ticked after a refused or failed settings save, so a retry with the right password removes the secret (#399).
@@ -34,6 +37,10 @@ rollback requires restoring the backup taken before the upgrade. See
 - An end date of `9999-12-31` means no end date in History, the API, and evidence packs, instead of matching nothing (#410).
 - A ledger checkpoint whose notification was dead-lettered, or that went to a destination you have since replaced, is sent again at the next six-hour interval even when the ledger has not moved. A delivered checkpoint is still not sent twice unless you turn on the repeat. A checkpoint sent by 0.20.x does not record its destination or delivery, so it is not sent again (#403).
 - `tailstate evidence checkpoint` shows whether the last checkpoint is pending, delivered, failed, or unknown, instead of only that it was queued (#403).
+- Choose the correct automatic message format for `mqtts` and `xmpps` (plain text) and `hangouts` (Slack mrkdwn) destinations, which received raw Markdown before (#411).
+
+### Documentation
+- Correct the documented field path for muting a posture attribute to `postureAttributes.attributes.custom:tier`. A rule with the old path was accepted but never matched (#408).
 
 ## [0.20.5] - 2026-12-25
 

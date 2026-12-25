@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -146,5 +147,39 @@ func TestCommitExpiryWarningsIsAtomicWithState(t *testing.T) {
 	records, err := st.CollectorSnapshots(ctx, generation, "devices")
 	if err != nil || len(records) != 0 {
 		t.Fatalf("records=%v err=%v", records, err)
+	}
+}
+
+// TestCommitExpiryWarningsKeepsDueWarningsWhilePaused checks that a commit
+// with messages but no enabled destination records nothing, while a check with
+// nothing to send still stores its state.
+func TestCommitExpiryWarningsKeepsDueWarningsWhilePaused(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	generation, err := st.SaveSettings(ctx, settings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec("UPDATE notification_destinations SET enabled=0"); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := st.CommitExpiryWarnings(ctx, generation, nil, "none due"); err != nil || !committed {
+		t.Fatalf("commit without messages=%v err=%v", committed, err)
+	}
+	if committed, err := st.CommitExpiryWarnings(ctx, generation, []notify.Message{notify.Text("warning")}, "warned"); !errors.Is(err, ErrNoEnabledDestination) || committed {
+		t.Fatalf("paused commit=%v err=%v", committed, err)
+	}
+	if state, err := st.ExpiryWarningState(ctx); err != nil || state != "none due" {
+		t.Fatalf("paused commit advanced the state to %q err=%v", state, err)
+	}
+	// A deleted destination does not count as enabled either.
+	if _, err := st.db.Exec("UPDATE notification_destinations SET enabled=1,deleted_at='2026-01-01T00:00:00Z'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CommitExpiryWarnings(ctx, generation, []notify.Message{notify.Text("warning")}, "warned"); !errors.Is(err, ErrNoEnabledDestination) {
+		t.Fatalf("commit with only a deleted destination err=%v", err)
+	}
+	if rows := outboxRowCount(t, st); rows != 0 {
+		t.Fatalf("paused commits queued %d rows", rows)
 	}
 }

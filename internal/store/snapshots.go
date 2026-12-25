@@ -106,7 +106,11 @@ func (s *Store) ApplyBatchWithOptions(ctx context.Context, generation int64, res
 		return ChangeBatchResult{}, nil
 	}
 	now := time.Now().UTC()
-	apply := &batchApply{ctx: ctx, tx: tx, generation: generation, now: now, observedAt: formatTimestamp(now), limits: s.StorageLimits(), fetched: make(map[string]time.Time, len(results))}
+	notifiable, err := destinationEnabledTx(ctx, tx)
+	if err != nil {
+		return ChangeBatchResult{}, err
+	}
+	apply := &batchApply{ctx: ctx, tx: tx, generation: generation, now: now, notifiable: notifiable, observedAt: formatTimestamp(now), limits: s.StorageLimits(), fetched: make(map[string]time.Time, len(results))}
 	for resultIndex, result := range results {
 		if result.Error != nil {
 			continue
@@ -166,6 +170,9 @@ type batchApply struct {
 	now        time.Time
 	observedAt string
 	limits     StorageLimits
+	// notifiable reports whether any destination is enabled. A collector is
+	// marked as reported unhealthy only when somebody can receive the notice.
+	notifiable bool
 	// fetched is each applied collector's fetch time (see fetchedAt).
 	fetched map[string]time.Time
 
@@ -213,8 +220,10 @@ func (a *batchApply) noteTruncation(collector, resource string, value storedValu
 // collector is demoted only on the second consecutive response, and that
 // demotion is a health transition: change detection for an established
 // baseline has stopped, so it is notified once (and its later recovery
-// too). A collector that never had a baseline is a plan-capability state
-// and is demoted silently.
+// too). While no destination is enabled the notice stays pending, and the
+// first later unsupported response that finds one reports it. A collector
+// that never had a baseline is a plan-capability state and is demoted
+// silently.
 func (a *batchApply) unsupportedCollector(result model.Collected) error {
 	ctx, tx := a.ctx, a.tx
 	var supported, baseline, notified int
@@ -235,10 +244,10 @@ func (a *batchApply) unsupportedCollector(result model.Collected) error {
 	if reason == "" {
 		reason = "unsupported"
 	}
-	// Reaching here with a supported baseline means this response confirmed
-	// the pending one. A collector already reported unhealthy keeps that
-	// notice and recovers once.
-	if stateErr == nil && supported == 1 && baseline == 1 && notified == 0 {
+	// Reaching here with a baseline means this response confirmed the pending
+	// one, or rechecked a collector demoted while nobody could be notified. A
+	// collector already reported unhealthy keeps that notice and recovers once.
+	if stateErr == nil && baseline == 1 && notified == 0 && a.notifiable {
 		notified = 1
 		a.unhealthy = append(a.unhealthy, notify.CollectorHealth{Collector: result.Collector, Reason: healthUnsupported, Detail: demotionDetail(reason)})
 	}
@@ -821,7 +830,9 @@ type CollectorFailure struct {
 // crosses the failure threshold. A collector is marked notified only in that
 // transaction, as CommitExpiryWarnings commits its warning state with its
 // messages, so the flag and the outbox row commit together or not at all.
-// Nothing is written when the monitoring generation is no longer active.
+// While no destination is enabled the failures are stored but the collector is
+// not marked, so its next failure reports it again. Nothing is written when the
+// monitoring generation is no longer active.
 func (s *Store) RecordCollectorHealth(ctx context.Context, generation int64, failures []CollectorFailure, messages notify.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -849,7 +860,8 @@ func (s *Store) RecordCollectorHealth(ctx context.Context, generation int64, fai
 }
 
 // recordCollectorFailuresTx stores each failure in tx and returns the
-// collectors that cross the failure threshold with it. It writes nothing and
+// collectors to report: those at or past the failure threshold that have not
+// been reported yet, provided a destination is enabled. It writes nothing and
 // reports false when the monitoring generation is no longer the active one.
 func recordCollectorFailuresTx(ctx context.Context, tx *sql.Tx, generation int64, failures []CollectorFailure) ([]notify.CollectorHealth, bool, error) {
 	var activeGeneration int64
@@ -859,6 +871,10 @@ func recordCollectorFailuresTx(ctx context.Context, tx *sql.Tx, generation int64
 	if activeGeneration != generation {
 		return nil, false, nil
 	}
+	notifiable, err := destinationEnabledTx(ctx, tx)
+	if err != nil {
+		return nil, false, err
+	}
 	var reported []notify.CollectorHealth
 	for _, failure := range failures {
 		var count, notified int
@@ -867,7 +883,7 @@ func recordCollectorFailuresTx(ctx context.Context, tx *sql.Tx, generation int64
 			return nil, false, stateErr
 		}
 		count++
-		if count >= 3 && notified == 0 {
+		if count >= 3 && notified == 0 && notifiable {
 			notified = 1
 			reported = append(reported, notify.CollectorHealth{Collector: failure.Collector, Reason: failure.Reason})
 		}

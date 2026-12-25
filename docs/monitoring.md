@@ -165,7 +165,10 @@ The status page shows an **Expiring soon** card listing everything that expires
 within the widest window (14 days when warnings are disabled), using the same
 exclusions and tag filter. The first check runs two minutes after start-up so
 the first poll can refresh the snapshots; failed checks are retried after 15
-minutes.
+minutes. While warnings are due but no destination is enabled, nothing is
+marked as sent: the check runs every 15 minutes, and the warnings are queued
+within that time after a destination is enabled. After a long pause, one
+notification per window can arrive at once.
 
 ## Change attribution
 

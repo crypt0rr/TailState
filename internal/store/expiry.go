@@ -125,7 +125,9 @@ func (s *Store) ExpiryWarningState(ctx context.Context) (string, error) {
 // the new warning state in one transaction, so a crash can neither lose a
 // warning that was marked as sent nor send a recorded warning twice. Nothing
 // is written, and false is returned, when the monitoring generation changed
-// while the check was running.
+// while the check was running. Nothing is written either while warnings are due
+// but no destination is enabled: ErrNoEnabledDestination is returned and the
+// warnings stay due.
 func (s *Store) CommitExpiryWarnings(ctx context.Context, generation int64, messages []notify.Message, state string) (bool, error) {
 	type encoded struct{ format, payload string }
 	payloads := make([]encoded, 0, len(messages))
@@ -147,6 +149,15 @@ func (s *Store) CommitExpiryWarnings(ctx context.Context, generation int64, mess
 	}
 	if active != generation {
 		return false, nil
+	}
+	if len(payloads) > 0 {
+		enabled, err := destinationEnabledTx(ctx, tx)
+		if err != nil {
+			return false, err
+		}
+		if !enabled {
+			return false, ErrNoEnabledDestination
+		}
 	}
 	now := formatTimestamp(time.Now())
 	for _, payload := range payloads {

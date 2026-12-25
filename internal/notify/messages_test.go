@@ -182,3 +182,19 @@ func sourceHealth(collector string, recovered bool) string {
 func update(previous, current string) string {
 	return Markdown(Context{Tailnet: "example.com"}.Update(previous, current, testObservedAt))
 }
+
+// TestStoragePressureNoticeNamesSizeLimitAndRemedies checks that the notice
+// is enough to act on: the used size, the limit, what happens at the limit,
+// and the documented remedies.
+func TestStoragePressureNoticeNamesSizeLimitAndRemedies(t *testing.T) {
+	message := Context{Label: "lab", Tailnet: "example.com", PublicURL: "https://tailstate.example"}.StoragePressure(StoragePressureCritical, 492<<20, 512<<20, testObservedAt)
+	want := "### 💾 TailState storage above 95% of its limit · lab (example.com)\n" +
+		"**Database size:** 492.0 MiB of 512.0 MiB used (96.1%)\n" +
+		"At the limit TailState can no longer record changes or queue notifications.\n" +
+		"Check the free space on the volume and raise `TAILSTATE_DATABASE_LIMIT_BYTES`, or reduce history growth. See \"Storage limits\" in docs/operations.md.\n" +
+		"Observed at 5 Oct 2026 12:00 UTC\n" +
+		"[Open TailState settings](https://tailstate.example/settings)"
+	if got := Markdown(message); got != want {
+		t.Fatalf("storage notice:\n%s\nwant:\n%s", got, want)
+	}
+}

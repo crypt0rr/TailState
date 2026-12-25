@@ -157,6 +157,9 @@ func (s *Store) SaveSettings(ctx context.Context, in Settings) (int64, error) {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM collector_state WHERE generation<>?", generation); err != nil {
 			return 0, err
 		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM meta WHERE key GLOB ?", unreadMetaPrefix+"*"); err != nil {
+			return 0, err
+		}
 		// Event-linked notifications describe the previous Tailnet/OAuth
 		// identity. Keep their history for audit, but do not deliver them after
 		// the monitor has switched identities. System/version notifications use a

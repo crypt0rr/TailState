@@ -354,6 +354,38 @@ the current file size, it is enforced at that size (and `doctor` reports
 the logical SQLite database, while the signed evidence ledger remains retained
 for audit and is never silently deleted to make room.
 
+#### Storage pressure notices
+
+At the limit TailState can record neither changes nor notifications, so it
+warns while there is still room: one notice when the used bytes exceed 80% of
+`TAILSTATE_DATABASE_LIMIT_BYTES`, and one when they exceed 95%. Every enabled
+[notification destination](notifications.md) receives them. These are the
+thresholds of the `TailStateStoragePressureHigh` and
+`TailStateStoragePressureCritical` rules in
+[Prometheus alerts](metrics.md#alerting); `doctor` and the
+Settings diagnostics warn at 90%.
+
+- The pressure is checked at startup and after every retention pass (at least
+  hourly), also after a pass that failed.
+- Each threshold is notified once. It is notified again only after the
+  pressure fell more than 5 percentage points below it, so below 75% or 90%,
+  and then exceeds it again. When both thresholds are exceeded between two
+  checks, only the 95% notice is sent.
+- While every destination is disabled the notice waits. It is sent by the first
+  check after a destination is enabled, if the pressure is still that high.
+
+To act on a notice, check the free space on the volume, raise
+`TAILSTATE_DATABASE_LIMIT_BYTES`, and restart TailState. To slow the growth of
+history instead, lower `TAILSTATE_EVENT_VALUE_LIMIT_BYTES`, which limits the
+values stored with new events; existing events are removed after 30 days.
+[Compaction](#compaction) returns free pages to the volume but hardly lowers
+the pressure, because free pages do not count as used.
+
+These notices do **not** cover a full volume. They compare the database with
+its configured limit only, so on a volume that runs out of space first the
+pressure stays low and no notice is sent. Monitor the free space of the volume
+that holds `/data` separately.
+
 ### Retention cleanup
 
 Retention cleanup is resumable and writer-friendly. Each table is processed in keyset batches of at most 128 rows, and each transaction has a 250 ms budget. A transaction that runs past its budget does not fail the pass: it is logged as a `retention cleanup transaction exceeded its budget` warning naming the table, that table is left for a later pass, and the other tables still run. The one exception is an expired change batch larger than 128 events, which is retried in the same pass with the whole two-second pass budget; that single transaction may hold the writer for up to two seconds. A pass starts a transaction only while a full 250 ms budget remains, so it stops after about two seconds with work left instead of shortening a transaction, and when work remains the monitor schedules a continuation within one second instead of waiting for the hourly sweep. A pass that logged an overrun is rescheduled on the failure backoff schedule and is not counted as a failure, so a batch that cannot be removed within the pass budget keeps `tailstate_cleanup_remaining` at `1` and logs a warning on each attempt, spaced further apart each time. A failed pass is retried after one second, and consecutive failures double that delay up to the hourly sweep interval, so a persistent error (for example a full disk) does not retry every second; the next successful pass resets the backoff. Cleanup logs include per-table row counts, transaction count, duration, failures, and the remaining-work flag. The same information is available through `tailstate_cleanup_*` metrics. Active notification and webhook leases are never dead-lettered until their lease has expired, and evidence-ledger rows are never removed by retention. An expired change batch is removed together with all of its events in one transaction (each transaction takes the oldest batches whose events fit in 128 rows, or a single larger batch), and `evidence audit` reads each batch with its events in one read transaction, so the audit and evidence exports never see a partly deleted batch: a batch is either complete and verifies, or gone and its ledger entry counts as unverifiable. Administrative audit records use their own 365-day retention period.

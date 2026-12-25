@@ -17,7 +17,8 @@ var (
 	// snapshots before the first expiry check reads them.
 	expiryInitialDelay = 2 * time.Minute
 	// expiryCheckInterval is the cadence of the expiry horizon check. A failed
-	// check is retried after expiryRetryInterval.
+	// check, and one whose warnings wait for an enabled destination, is
+	// retried after expiryRetryInterval.
 	expiryCheckInterval = 24 * time.Hour
 	expiryRetryInterval = 15 * time.Minute
 )
@@ -31,7 +32,9 @@ type ExpiryReport struct {
 // CheckExpiry runs one expiry horizon check over the current device and key
 // snapshots and enqueues one grouped system notification per window that was
 // newly crossed. The warning state is committed with the notifications, so
-// each resource and window alerts once per expiry value.
+// each resource and window alerts once per expiry value. While no destination
+// is enabled, due warnings stay due and store.ErrNoEnabledDestination is
+// returned.
 func (e *Engine) CheckExpiry(ctx context.Context, now time.Time) (ExpiryReport, error) {
 	settings, err := e.store.Settings(ctx)
 	if err != nil {
@@ -90,6 +93,9 @@ func (e *Engine) expiryWorker(ctx context.Context) {
 				return
 			case errors.Is(err, sql.ErrNoRows):
 				// An unconfigured installation has no settings row yet.
+				timer.Reset(expiryRetryInterval)
+			case errors.Is(err, store.ErrNoEnabledDestination):
+				slog.Warn("expiry warnings are waiting: no notification destination is enabled")
 				timer.Reset(expiryRetryInterval)
 			default:
 				slog.Error("expiry check failed", "error", err)

@@ -39,7 +39,7 @@ Because the last group has an open schema, a field that Tailscale adds to its AP
 - The first complete supported inventory is a silent baseline.
 - Stable additions and modifications alert on the next successful poll.
 - Removals require absence from two complete successful polls.
-- When a complete response suddenly omits most of a collector's stored resources (at least 3, and more than it returned), the mass-removal guard treats it as possibly degraded data: the snapshots are kept, the collector shows as degraded, and one health notification ("possible mass removal") is queued on the first guarded poll. After two consecutive guarded responses the new population is accepted and the normal two-poll removal confirmation follows, so a real mass removal is reported about three polls later than an ordinary one. Those removals are attributed from the last successful poll before the guard engaged.
+- When a complete response suddenly omits most of a collector's stored resources (at least 3, and more than it returned), the mass-removal guard treats it as possibly degraded data: the snapshots are kept, the collector shows as degraded, and one health notification ("possible mass removal") is queued on the first guarded poll. After two consecutive guarded responses the new population is accepted and the normal two-poll removal confirmation follows; polls that failed for another reason just before do not count towards those two. A real mass removal is therefore reported about three polls later than an ordinary one. The first guarded response restarts the collector's count of consecutive failures, which the retry backoff and the "unhealthy" notice also use. Removals recorded after the guard releases are attributed from the last successful poll before the guard engaged.
 - One device change is reported once. A device's appearance and removal are `devices` events only (its `device_details` snapshot is created and deleted silently); routes and client/OS versions are reported by `devices`, so `device_details` does not fetch the routes endpoint and ignores the `node:os`, `node:osVersion`, and `node:tsVersion` posture attributes. Snapshots stored by older releases are re-normalized before diffing, so upgrading does not report drift. A DNS snapshot stored from the legacy endpoints is compared with the `dns/configuration` response only on the fields both express (nameservers, MagicDNS, search paths, split DNS), so the upgrade, and any later fallback between the two endpoints, is silent unless one of those fields actually changed. New collectors (`services`, `oauth_apps`) take a silent baseline on their first successful poll.
 - Changes are recorded per field, with dotted paths for nested objects (`postureAttributes.attributes.custom:tier`). A list of objects that each carry a unique `id` (or, failing that, a unique `nodeId` or `address`), such as a device's `deviceInvites`, is compared element by element: a change inside one element is recorded at that element's path (`deviceInvites[5861427050514914].tailnetId`), and an added or removed element is one change at `deviceInvites[5861427050514914]`. A non-empty list that appears where the field was `null` or absent (or disappears into `null` or absence) is compared with an empty list, so each of its elements is one added (or removed) element. Reordering such a list is not a change. Lists of plain values, lists without such an identity, and the ordered DNS nameserver and search-path lists are compared as one value. Events recorded by earlier releases keep their whole-list fields. A change records at most 24 fields; the rest are counted.
 - Failed or partial polls never delete snapshots.
@@ -165,7 +165,10 @@ The status page shows an **Expiring soon** card listing everything that expires
 within the widest window (14 days when warnings are disabled), using the same
 exclusions and tag filter. The first check runs two minutes after start-up so
 the first poll can refresh the snapshots; failed checks are retried after 15
-minutes.
+minutes. While warnings are due but no destination is enabled, nothing is
+marked as sent: the check runs every 15 minutes, and the warnings are queued
+within that time after a destination is enabled. After a long pause, one
+notification per window can arrive at once.
 
 ## Change attribution
 
@@ -182,10 +185,11 @@ when a poll can produce a change.
   both sides for clock skew (and by the polling interval when a removal is
   confirmed, because removals are reported one poll after the resource
   disappeared; a removal held back by the mass-removal guard is searched from
-  the last successful poll before the guard engaged). The window is at most 24 hours,
-  at most 5,000 entries are read, and the lookup has a strict 10-second
-  budget: a slow or failing audit log delays a batch by at most that budget
-  and never fails it.
+  the last successful poll before the guard engaged). When partial polls left
+  the changed device out, the window starts at the last poll that did read it.
+  The window is at most 24 hours, at most 5,000 entries are read, and the
+  lookup has a strict 10-second budget: a slow or failing audit log delays a
+  batch by at most that budget and never fails it.
 - **Matching.** Entries are correlated with each change by target: devices by
   their node ID, users, auth keys, invites, and webhooks by ID, and the
   policy file, DNS, contacts, log streaming, posture integrations, and tailnet
@@ -203,7 +207,13 @@ when a poll can produce a change.
   at or before the time the change's collector was fetched wins, so an edit
   made while the rest of the poll was still running is not credited with it;
   an entry up to two minutes after the fetch (clock skew) is used only when
-  none before it matches. Failed attempts are ignored. Device share
+  none before it matches. An entry from more than two minutes before the last
+  read of a changed resource never matches, also when another resource widens
+  the window: that read already contained the edit. TailState keeps the last
+  read time of the devices that partial polls leave out until the next complete
+  poll. When that time is not known it uses the previous successful poll, so a
+  doubtful case shows "actor unknown" instead of a wrong name. Failed attempts
+  are ignored. Device share
   (`deviceInvites`) changes are matched to the audit log's Invite and Share
   entries (creating, accepting, updating, or deleting a node share or its
   invite), never to a NODE entry: an entry fits when it names one of the

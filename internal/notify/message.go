@@ -30,18 +30,28 @@ type Message struct {
 	Severity string `json:"severity,omitempty"`
 }
 
-// Fixed severities of system notifications: collector failures and
-// configuration changes are urgent, expiry warnings are not yet, and
-// recoveries, release notices, ledger checkpoints, and the Settings test are
-// routine.
+// Fixed severities of system notifications: collector failures, configuration
+// changes, and a database about to reach its budget are urgent, expiry
+// warnings and earlier storage pressure are not yet, and recoveries, release
+// notices, ledger checkpoints, and the Settings test are routine.
 const (
-	severityUnhealthy   = model.SeverityHigh
-	severityAdminChange = model.SeverityHigh
-	severityExpiry      = model.SeverityMedium
-	severityRecovered   = model.SeverityLow
-	severityUpdate      = model.SeverityLow
-	severityCheckpoint  = model.SeverityLow
-	severityTest        = model.SeverityLow
+	severityUnhealthy       = model.SeverityHigh
+	severityAdminChange     = model.SeverityHigh
+	severityStorageCritical = model.SeverityHigh
+	severityStorageHigh     = model.SeverityMedium
+	severityExpiry          = model.SeverityMedium
+	severityRecovered       = model.SeverityLow
+	severityUpdate          = model.SeverityLow
+	severityCheckpoint      = model.SeverityLow
+	severityTest            = model.SeverityLow
+)
+
+// Storage pressure thresholds that are notified, in percent of the database
+// budget. The TailStateStoragePressureHigh and TailStateStoragePressureCritical
+// rules in docs/prometheus/alerts.yml use the same values.
+const (
+	StoragePressureHigh     = 80
+	StoragePressureCritical = 95
 )
 
 // Line kinds. A plain line is a paragraph line, an item is a bulleted detail
@@ -352,6 +362,30 @@ func (c Context) LedgerCheckpoint(sequence int64, head, keyID, signature string,
 		line(strong("Signature:"), lit(" "), code(signature)),
 		observedLine(recordedAt),
 	)
+}
+
+// StoragePressure warns that the database uses more than threshold percent of
+// its configured budget. It is sent while there is still room to queue it: at
+// the limit neither changes nor notifications can be stored.
+func (c Context) StoragePressure(threshold int, usedBytes, limitBytes int64, observedAt time.Time) Message {
+	severity := severityStorageHigh
+	if threshold >= StoragePressureCritical {
+		severity = severityStorageCritical
+	}
+	lines := []Line{
+		line(strong("Database size:"), lit(fmt.Sprintf(" %s of %s used (%.1f%%)", mebibytes(usedBytes), mebibytes(limitBytes), 100*float64(usedBytes)/float64(max(limitBytes, 1))))),
+		line(lit("At the limit TailState can no longer record changes or queue notifications.")),
+		line(lit("Check the free space on the volume and raise "), code("TAILSTATE_DATABASE_LIMIT_BYTES"), lit(", or reduce history growth. See \"Storage limits\" in docs/operations.md.")),
+		observedLine(observedAt),
+	}
+	if settingsURL := c.SettingsURL(); settingsURL != "" {
+		lines = append(lines, line(link("Open TailState settings", settingsURL)))
+	}
+	return c.message(severity, "💾", fmt.Sprintf("TailState storage above %d%% of its limit", threshold), lines...)
+}
+
+func mebibytes(bytes int64) string {
+	return fmt.Sprintf("%.1f MiB", float64(bytes)/(1<<20))
 }
 
 // Test is the message sent by the Settings "Send test" action. It names the

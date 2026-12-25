@@ -140,6 +140,7 @@ func tenantMessages(r *rand.Rand) []Message {
 		context.Update(value(), value(), testObservedAt),
 		context.AdminChange(value(), []string{value(), value()}, value(), value(), testObservedAt),
 		context.Test(testObservedAt),
+		context.StoragePressure(StoragePressureHigh, 81<<20, 100<<20, testObservedAt),
 		context.ExpiryWarning(3, []ExpiryLine{{Kind: value(), Name: value(), Tags: []string{value()}, Expires: testObservedAt.Add(48 * time.Hour), DaysLeft: 2}}, testObservedAt),
 	}
 }

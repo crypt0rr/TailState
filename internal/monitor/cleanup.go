@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"time"
@@ -75,6 +76,30 @@ func (b *cleanupBackoff) next(remaining bool, err error) time.Duration {
 	return cleanupPollInterval
 }
 
+// checkStoragePressure queues a notice when the database crossed a storage
+// pressure threshold. It runs after every retention pass, also a failed one:
+// a pass that cannot remove expired rows is when the database keeps growing.
+func (e *Engine) checkStoragePressure(ctx context.Context) {
+	threshold := 0
+	settings, err := e.store.Settings(ctx)
+	if err == nil {
+		threshold, err = e.store.RecordStoragePressure(ctx, e.notificationContext(settings))
+	}
+	switch {
+	case err == nil:
+		if threshold > 0 {
+			slog.Warn("storage pressure notice enqueued", "threshold_percent", threshold)
+		}
+	case ctx.Err() != nil:
+	case errors.Is(err, sql.ErrNoRows):
+		// An unconfigured installation has no settings row and records nothing.
+	case errors.Is(err, store.ErrNoEnabledDestination):
+		slog.Warn("storage pressure notice is waiting: no notification destination is enabled")
+	default:
+		slog.Error("storage pressure check failed", "error", err)
+	}
+}
+
 // cleanupPass runs one retention pass, logs what happened, and returns the
 // delay before the next pass. Each transaction that overran its budget is
 // logged as a warning, even when the pass itself succeeded.
@@ -84,6 +109,7 @@ func (e *Engine) cleanupPass(ctx context.Context, options store.CleanupOptions, 
 	for _, overrun := range stats.Overruns {
 		slog.Warn("retention cleanup transaction exceeded its budget", "phase", overrun.Phase, "budget_ms", overrun.Budget.Milliseconds(), "escalated", overrun.Escalated)
 	}
+	e.checkStoragePressure(ctx)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			if initial {

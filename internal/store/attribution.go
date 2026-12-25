@@ -93,16 +93,59 @@ type snapshotProbe struct {
 	missing int
 }
 
+// attributionBounds is the audit window searched for one batch and, for each
+// change, the earliest entry that may explain it. The window reaches back to
+// the oldest of those times, so it is not a bound by itself: the last read of
+// a resource already contained every edit made before it, and crediting a
+// later change to such an edit names the wrong actor.
+type attributionBounds struct {
+	window     AttributionWindow
+	collectors map[string]collectorBounds
+}
+
+// collectorBounds holds the bounds of one collector's changes, each with the
+// clock-skew tolerance applied.
+type collectorBounds struct {
+	// read bounds a change of a resource read by the previous successful poll.
+	read time.Time
+	// removed bounds a confirmed removal.
+	removed time.Time
+	// unread bounds a change of a resource that partial polls left out since
+	// its last read, by resource ID.
+	unread map[string]time.Time
+}
+
+// earliest returns the time of the earliest audit entry that may explain
+// change. It reports false for a collector without bounds.
+func (b attributionBounds) earliest(change model.Change) (time.Time, bool) {
+	bounds, ok := b.collectors[change.Collector]
+	if !ok {
+		return time.Time{}, false
+	}
+	start := bounds.read
+	if change.Kind == "removed" {
+		start = bounds.removed
+	} else if unread, ok := bounds.unread[change.ResourceID]; ok {
+		start = unread
+	}
+	if start.Before(b.window.Start) {
+		start = b.window.Start
+	}
+	return start, true
+}
+
 // attributionWindow decides, without opening a write transaction, whether
 // the results can produce a change and, if so, the audit window to search:
-// from the previous successful poll of the affected collectors (minus the
-// clock-skew tolerance, and minus the removal lookback when a resource is
-// about to be confirmed removed) to now plus the tolerance, at most
-// MaxAttributionWindow long.
-func (s *Store) attributionWindow(ctx context.Context, generation int64, results []model.Collected, canonical [][]canonicalResource, removalLookback time.Duration, now time.Time) (AttributionWindow, bool, error) {
+// from the last read of the changed resources (minus the clock-skew
+// tolerance, and minus the removal lookback when a resource is about to be
+// confirmed removed) to now plus the tolerance, at most MaxAttributionWindow
+// long. The last read is the previous successful poll of the collector, or an
+// earlier one for a resource that partial polls have left out since.
+func (s *Store) attributionWindow(ctx context.Context, generation int64, results []model.Collected, canonical [][]canonicalResource, removalLookback time.Duration, now time.Time) (attributionBounds, bool, error) {
 	db := s.readDB()
 	var start time.Time
 	needed := false
+	collectors := make(map[string]collectorBounds, len(results))
 	for index, result := range results {
 		if result.Error != nil || result.Unsupported {
 			continue
@@ -114,17 +157,18 @@ func (s *Store) attributionWindow(ctx context.Context, generation int64, results
 			continue
 		}
 		if err != nil {
-			return AttributionWindow{}, false, err
+			return attributionBounds{}, false, err
 		}
 		stored, err := probeSnapshots(ctx, db, generation, result.Collector)
 		if err != nil {
-			return AttributionWindow{}, false, err
+			return attributionBounds{}, false, err
 		}
-		changed, removal := false, false
+		var changed []string
+		removal := false
 		for resourceIndex, resource := range result.Resources {
 			previous, ok := stored[resource.ID]
 			if !ok || previous.hash != canonical[index][resourceIndex].hash {
-				changed = true
+				changed = append(changed, resource.ID)
 			}
 			delete(stored, resource.ID)
 		}
@@ -135,7 +179,7 @@ func (s *Store) attributionWindow(ctx context.Context, generation int64, results
 				}
 			}
 		}
-		if !changed && !removal {
+		if len(changed) == 0 && !removal {
 			continue
 		}
 		needed = true
@@ -143,34 +187,70 @@ func (s *Store) attributionWindow(ctx context.Context, generation int64, results
 		if parsed, parseErr := time.Parse(time.RFC3339Nano, lastSuccess); parseErr == nil {
 			since = parsed
 		}
+		earliest := since.Add(-AttributionClockSkew)
+		bounds := collectorBounds{read: earliest, removed: earliest}
+		if len(changed) > 0 {
+			if bounds.unread, err = unreadBounds(ctx, db, generation, result.Collector, lastSuccess, changed); err != nil {
+				return attributionBounds{}, false, err
+			}
+			for _, unread := range bounds.unread {
+				earliest = earlierTime(earliest, unread)
+			}
+		}
 		if removal {
 			// A removal held back by the mass-removal guard is confirmed up
 			// to two polls later than usual; search from the last
 			// successful poll before the guard engaged.
 			guardedSince, guardErr := removalGuardSince(ctx, db, generation, result.Collector)
 			if guardErr != nil {
-				return AttributionWindow{}, false, guardErr
+				return attributionBounds{}, false, guardErr
 			}
 			if !guardedSince.IsZero() && guardedSince.Before(since) {
 				since = guardedSince
 			}
+			bounds.removed = since.Add(-AttributionClockSkew - max(removalLookback, 0))
+			earliest = earlierTime(earliest, bounds.removed)
 		}
-		since = since.Add(-AttributionClockSkew)
-		if removal {
-			since = since.Add(-max(removalLookback, 0))
-		}
-		if start.IsZero() || since.Before(start) {
-			start = since
+		collectors[result.Collector] = bounds
+		if start.IsZero() || earliest.Before(start) {
+			start = earliest
 		}
 	}
 	if !needed {
-		return AttributionWindow{}, false, nil
+		return attributionBounds{}, false, nil
 	}
 	end := now.Add(AttributionClockSkew)
 	if earliest := end.Add(-MaxAttributionWindow); start.Before(earliest) {
 		start = earliest
 	}
-	return AttributionWindow{Start: start.UTC(), End: end.UTC()}, true, nil
+	return attributionBounds{window: AttributionWindow{Start: start.UTC(), End: end.UTC()}, collectors: collectors}, true, nil
+}
+
+func earlierTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+// unreadBounds returns the bounds of the changed resources that partial polls
+// have left out since their last read.
+func unreadBounds(ctx context.Context, db rowQueryer, generation int64, collector, lastSuccess string, changed []string) (map[string]time.Time, error) {
+	since, err := unreadSince(ctx, db, generation, collector, lastSuccess)
+	if err != nil || len(since) == 0 {
+		return nil, err
+	}
+	bounds := map[string]time.Time{}
+	for _, id := range changed {
+		read, ok := since[id]
+		if !ok {
+			continue
+		}
+		if parsed, parseErr := time.Parse(time.RFC3339Nano, read); parseErr == nil {
+			bounds[id] = parsed.Add(-AttributionClockSkew)
+		}
+	}
+	return bounds, nil
 }
 
 // removalGuardSince returns the last successful poll of a collector before
@@ -217,17 +297,17 @@ func probeSnapshots(ctx context.Context, db *sql.DB, generation int64, collector
 // lookupAttribution runs the optional attribution lookup within its budget.
 // It never returns an error: a failed probe skips attribution, and a lookup
 // that overruns its budget is reported as unavailable.
-func (s *Store) lookupAttribution(ctx context.Context, generation int64, results []model.Collected, canonical [][]canonicalResource, options BatchOptions, now time.Time) (AttributionResult, AttributionWindow) {
+func (s *Store) lookupAttribution(ctx context.Context, generation int64, results []model.Collected, canonical [][]canonicalResource, options BatchOptions, now time.Time) (AttributionResult, attributionBounds) {
 	if options.Attribute == nil {
-		return AttributionResult{}, AttributionWindow{}
+		return AttributionResult{}, attributionBounds{}
 	}
-	window, needed, err := s.attributionWindow(ctx, generation, results, canonical, options.RemovalLookback, now)
+	bounds, needed, err := s.attributionWindow(ctx, generation, results, canonical, options.RemovalLookback, now)
 	if err != nil {
 		slog.Warn("attribution window could not be determined", "error", err)
-		return AttributionResult{}, AttributionWindow{}
+		return AttributionResult{}, attributionBounds{}
 	}
 	if !needed {
-		return AttributionResult{}, AttributionWindow{}
+		return AttributionResult{}, attributionBounds{}
 	}
 	budget := options.Budget
 	if budget <= 0 {
@@ -235,7 +315,7 @@ func (s *Store) lookupAttribution(ctx context.Context, generation int64, results
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	result := options.Attribute(lookupCtx, window)
+	result := options.Attribute(lookupCtx, bounds.window)
 	switch result.Status {
 	case AttributionComplete, AttributionUnsupported:
 	default:
@@ -249,11 +329,11 @@ func (s *Store) lookupAttribution(ctx context.Context, generation int64, results
 	if result.Status != AttributionComplete {
 		result.Entries = nil
 	}
-	return result, window
+	return result, bounds
 }
 
 // attributeChange correlates one recorded change with the looked-up entries
-// inside the window. observed is when the change's collector was fetched:
+// inside its own bounds. observed is when the change's collector was fetched:
 // the latest matching entry at or before it explains the change, and an
 // entry within the clock-skew tolerance after it is used only when none
 // does, so an edit made after the fetch (while later collectors of the poll
@@ -261,13 +341,17 @@ func (s *Store) lookupAttribution(ctx context.Context, generation int64, results
 //
 // related are further snapshots of the changed resource that identify it
 // (see model.Attribute).
-func attributeChange(entry recordedChange, lookup AttributionResult, window AttributionWindow, observed time.Time, related ...[]byte) *model.Attribution {
+func attributeChange(entry recordedChange, lookup AttributionResult, bounds attributionBounds, observed time.Time, related ...[]byte) *model.Attribution {
 	if lookup.Status != AttributionComplete || len(lookup.Entries) == 0 {
+		return nil
+	}
+	earliest, bounded := bounds.earliest(entry.Change)
+	if !bounded {
 		return nil
 	}
 	entries := make([]model.AuditEntry, 0, len(lookup.Entries))
 	for _, candidate := range lookup.Entries {
-		if candidate.EventTime.Before(window.Start) {
+		if candidate.EventTime.Before(earliest) {
 			continue
 		}
 		entries = append(entries, candidate)

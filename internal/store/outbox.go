@@ -249,6 +249,21 @@ func (s *Store) readOutboxItem(scanner outboxScanner) (OutboxItem, error) {
 	return item, nil
 }
 
+// ErrNoEnabledDestination is returned when a system notice that is still true
+// has no enabled destination to go to. Nothing was recorded, so the caller
+// tries again until a destination is enabled.
+var ErrNoEnabledDestination = errors.New("no notification destination is enabled")
+
+// destinationEnabledTx reports whether enqueueOutboxTx would reach any
+// destination. A notice about a lasting condition checks it in the transaction
+// that marks the notice as sent, so a pause of every destination leaves the
+// notice pending instead of consuming it.
+func destinationEnabledTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var enabled int
+	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM notification_destinations WHERE enabled=1 AND deleted_at IS NULL)").Scan(&enabled)
+	return enabled == 1, err
+}
+
 func enqueueOutboxTx(ctx context.Context, tx *sql.Tx, payloadFormat, payload, now string, batchID int64) error {
 	rows, err := tx.QueryContext(ctx, "SELECT id FROM notification_destinations WHERE enabled=1 AND deleted_at IS NULL ORDER BY id")
 	if err != nil {

@@ -107,6 +107,8 @@ func TestSeverityMapsToProviderPriorityAndColour(t *testing.T) {
 		ptr(context.CollectorsUnhealthy([]CollectorHealth{{Collector: "devices"}}, testObservedAt)):                         model.SeverityHigh,
 		ptr(context.AdminChange("Signed in", nil, "", "", testObservedAt)):                                                  model.SeverityHigh,
 		ptr(context.ExpiryWarning(3, []ExpiryLine{{Kind: "Auth key", Name: "k", Expires: testObservedAt}}, testObservedAt)): model.SeverityMedium,
+		ptr(context.StoragePressure(StoragePressureHigh, 81, 100, testObservedAt)):                                          model.SeverityMedium,
+		ptr(context.StoragePressure(StoragePressureCritical, 96, 100, testObservedAt)):                                      model.SeverityHigh,
 		ptr(context.CollectorsRecovered([]string{"devices"}, testObservedAt)):                                               model.SeverityLow,
 		ptr(context.Update("1", "2", testObservedAt)):                                                                       model.SeverityLow,
 		ptr(context.Test(testObservedAt)):                                                                                   model.SeverityLow,

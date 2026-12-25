@@ -36,10 +36,10 @@ validation or delivery after an upgrade. In particular:
   and a Lark token must be a single path segment.
 - MQTT topics cannot contain `+`, `#`, or a null character. MQTT and SMTP
   ports must be between 1 and 65535.
-- Rocket.Chat and Zulip reject unknown query keys. Queries cannot contain
-  malformed escapes or literal semicolons (except in ntfy), a setting cannot
-  appear under two spellings such as `title` and `Title`, and URLs cannot
-  end in a bare `#`.
+- Rocket.Chat, Zulip, Microsoft Teams, and Notifiarr reject unknown query
+  keys. Queries cannot contain malformed escapes or literal semicolons
+  (except in ntfy), a setting cannot appear under two spellings such as
+  `title` and `Title`, and URLs cannot end in a bare `#`.
 - A Matrix send joins each configured room before posting, even when the
   destination specifies a room ID. The account must be able to join the room.
   A send without configured rooms fails if the account has joined none.
@@ -47,9 +47,21 @@ validation or delivery after an upgrade. In particular:
   parameter. Use the signed URL from a workflow trigger that accepts requests
   without sign-in.
 
-After upgrading, use **Test** for every enabled destination in Settings and
-correct rejected URLs using the provider's current format. TailState does
-not rewrite stored destination URLs. For a self-hosted HTTPS endpoint, use
+TailState checks the stored URL of every enabled destination when it starts,
+in [`doctor`](operations.md#deployment-diagnostics), and on the Settings page.
+A destination whose URL is rejected is named there, never with its URL.
+TailState still starts, and the other destinations keep working.
+
+A notification for a rejected URL is recorded as "destination URL is not
+accepted by this release; edit the destination" and is not dead-lettered at
+once: it stays queued with the normal retries. Correct the URL in Settings,
+using the provider's current format, and the waiting notifications are
+delivered at their next retry, at most 72 minutes later. Those that have
+waited for 24 hours are dead-lettered. TailState does not rewrite stored
+destination URLs.
+
+The check only parses the URL. After upgrading, also use **Test** for every
+enabled destination in Settings. For a self-hosted HTTPS endpoint, use
 a certificate trusted by TailState; `disabletls` selects an unencrypted
 connection and must not be used to solve certificate verification failures.
 

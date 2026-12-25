@@ -279,3 +279,35 @@ func TestConcurrentSendsRecordIndependentOutcomes(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// TestRejectedURLHasAFixedRetryableReason guards a stored destination whose
+// URL the pinned Shoutrrr no longer accepts: the persisted reason says so
+// without any part of the URL, and it is not permanent, so correcting the URL
+// still delivers the waiting notifications.
+func TestRejectedURLHasAFixedRetryableReason(t *testing.T) {
+	for _, serviceURL := range []string{
+		"teams://?host=https%3A%2F%2Fprod-00.westus.logic.azure.com%2Fworkflows%2Fhidden%2Finvoke",
+		teamsURL + "&hidden=1",
+		"rocketchat://hidden@chat.example/tokena/tokenb?hidden=1",
+		"notifiarr://hiddenkey?channel=123456789012345678&hidden=1",
+		// The parser's text names the key; it is not a delivery timeout.
+		"smtp://user:hidden@mail.example:25/?from=a@b.example&to=c@d.example&timeout=hidden",
+		"nosuchservice://hidden@host.example",
+	} {
+		err := New().Send(context.Background(), serviceURL, "hello")
+		if err == nil {
+			t.Fatalf("%s was accepted", serviceURL)
+		}
+		if IsPermanent(err) {
+			t.Fatalf("%s: a rejected URL must stay retryable: %v", serviceURL, err)
+		}
+		reason := SafeDeliveryError(err)
+		if reason != DestinationURLRejected || SafeDeliveryMessage(reason) != reason {
+			t.Fatalf("%s: reason=%q, persisted as %q", serviceURL, reason, SafeDeliveryMessage(reason))
+		}
+		// Settings still shows the redacted parser error for a test.
+		if shown := SafeTestError(err, serviceURL); !strings.HasPrefix(shown, "invalid notification URL") || strings.Contains(shown, "hidden") {
+			t.Fatalf("%s: test error=%q", serviceURL, shown)
+		}
+	}
+}

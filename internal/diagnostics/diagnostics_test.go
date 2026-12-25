@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -35,6 +36,26 @@ func TestBuildReportsPlaintextListenerAndPausedNotifications(t *testing.T) {
 	}
 	if _, ok := finding(report, "notifications_paused"); !ok {
 		t.Fatal("paused notification finding missing")
+	}
+}
+
+func TestBuildNamesDestinationsThatCannotDeliver(t *testing.T) {
+	healthy := Runtime{Configured: true, BaselineReady: true, Destinations: 2, EnabledDestinations: 2}
+	if report := Build(boot.Config{ListenAddr: "127.0.0.1:8080"}, healthy, nil); report.State != "ok" {
+		t.Fatalf("report without destination problems=%#v", report)
+	}
+	broken := healthy
+	broken.DestinationProblems = []DestinationProblem{{ID: 1, Name: "Team alerts", Reason: "first reason"}, {ID: 2, Name: "Pager", Reason: "second reason"}}
+	report := Build(boot.Config{ListenAddr: "127.0.0.1:8080"}, broken, nil)
+	var summaries []string
+	for _, item := range report.Findings {
+		if item.Code == "notification_destination_unusable" && item.Severity == SeverityWarning && item.Remediation != "" {
+			summaries = append(summaries, item.Summary)
+		}
+	}
+	want := []string{`Notification destination "Team alerts" cannot deliver: first reason.`, `Notification destination "Pager" cannot deliver: second reason.`}
+	if report.State != "warning" || !slices.Equal(summaries, want) {
+		t.Fatalf("state=%q summaries=%q, want %q", report.State, summaries, want)
 	}
 }
 

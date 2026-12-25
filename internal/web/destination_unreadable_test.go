@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/crypt0rr/tailstate/internal/notify"
 	"github.com/crypt0rr/tailstate/internal/secret"
 	"github.com/crypt0rr/tailstate/internal/store"
 )
@@ -67,5 +68,42 @@ func TestUndecryptableDestinationStaysManageable(t *testing.T) {
 	list, err = st.ListDestinations(ctx)
 	if err != nil || len(list) != 1 || list[0].Name != "Healthy hook" || list[0].ServiceURLUnreadable {
 		t.Fatalf("after removal destinations=%#v err=%v", list, err)
+	}
+}
+
+// TestSettingsNamesDestinationWithARejectedURL covers a stored URL that this
+// release no longer accepts: the deployment check in Settings names the
+// destination, escaped, with the fixed reason, until the URL is corrected.
+func TestSettingsNamesDestinationWithARejectedURL(t *testing.T) {
+	server, st, db, cookies := webServerWithDatabase(t)
+	ctx := context.Background()
+	destination := store.NotificationDestination{Name: "<b>Team</b>", ServiceURL: "generic://team.example/path", Enabled: true}
+	id, err := st.SaveDestination(ctx, destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := secret.NewBox(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := box.Seal("notification_destinations.service_url_enc:"+strconv.FormatInt(id, 10), "teams://?host=https%3A%2F%2Fprod-00.westus.logic.azure.com%2Fworkflows%2Fhidden%2Finvoke")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE notification_destinations SET service_url_enc=? WHERE id=?", sealed, id); err != nil {
+		t.Fatal(err)
+	}
+	page := authenticatedGet(t, server, "/settings", cookies)
+	body := page.Body.String()
+	want := "<strong>Notification destination &#34;&lt;b&gt;Team&lt;/b&gt;&#34; cannot deliver: " + notify.DestinationURLRejected + ".</strong>"
+	if page.Code != http.StatusOK || !strings.Contains(body, want) || strings.Contains(body, "<b>Team</b>") || strings.Contains(body, "workflows%2Fhidden") {
+		t.Fatalf("settings with a rejected URL status=%d body=%s", page.Code, body)
+	}
+	destination.ID = id
+	if _, err := st.SaveDestination(ctx, destination); err != nil {
+		t.Fatal(err)
+	}
+	if body := authenticatedGet(t, server, "/settings", cookies).Body.String(); strings.Contains(body, "cannot deliver") {
+		t.Fatalf("settings still reports a corrected destination: %s", body)
 	}
 }

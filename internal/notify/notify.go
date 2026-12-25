@@ -233,9 +233,26 @@ func Validate(serviceURL string) error {
 		return errors.New("notification URL is required")
 	}
 	if _, err := newSender(serviceURL, New().client, defaultTimeout); err != nil {
-		return fmt.Errorf("invalid notification URL (%s): %s", RedactURL(serviceURL), sanitize(err.Error(), serviceURL))
+		return rejectURL(serviceURL, err)
 	}
 	return nil
+}
+
+// DestinationURLRejected is the fixed reason for a stored service URL that the
+// pinned Shoutrrr does not accept, for example after an upgrade to a stricter
+// release. It is logged and persisted in place of the parser's error, which
+// can repeat parts of the URL.
+const DestinationURLRejected = "destination URL is not accepted by this release; edit the destination"
+
+// rejectedURLError reports a service URL for which no sender can be
+// constructed. Nothing was sent. It is not a DeliveryError and never
+// permanent: a corrected URL delivers the notifications that are waiting.
+type rejectedURLError struct{ message string }
+
+func (e *rejectedURLError) Error() string { return e.message }
+
+func rejectURL(serviceURL string, err error) error {
+	return &rejectedURLError{message: fmt.Sprintf("invalid notification URL (%s): %s", RedactURL(serviceURL), sanitize(err.Error(), serviceURL))}
 }
 
 // Send delivers a complete, pre-rendered message to exactly one destination.
@@ -272,7 +289,7 @@ func (s *SenderImpl) SendPrepared(ctx context.Context, serviceURL string, messag
 		if status, retryAfter := record.failure(); status != 0 {
 			return &DeliveryError{Status: status, Message: sanitize(err.Error(), serviceURL), RetryAfter: retryAfter, Permanent: permanentDeliveryFailure(err.Error(), status)}
 		}
-		return fmt.Errorf("invalid notification URL (%s): %s", RedactURL(serviceURL), sanitize(err.Error(), serviceURL))
+		return rejectURL(serviceURL, err)
 	}
 	// A message PrepareMessage has fitted is sent as it is (see Prepared.fitted).
 	body := message.Message()
@@ -435,6 +452,10 @@ func SafeDeliveryError(err error) string {
 			return httpFailureReason(delivery.Status)
 		}
 	}
+	var rejected *rejectedURLError
+	if errors.As(err, &rejected) {
+		return DestinationURLRejected
+	}
 	message := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(message, "deadline exceeded"), strings.Contains(message, "timeout"):
@@ -451,7 +472,7 @@ func SafeDeliveryError(err error) string {
 func SafeDeliveryMessage(message string) string {
 	message = strings.TrimSpace(message)
 	switch message {
-	case "destination disabled", "destination removed", "delivery retry window expired", "no notification destination configured", "monitoring identity changed", "collector reconciliation failed", "reconciliation retry window expired", "notification delivery failed", "notification delivery timed out", "notification delivery canceled", messageTooLargeReason:
+	case "destination disabled", "destination removed", "delivery retry window expired", "no notification destination configured", "monitoring identity changed", "collector reconciliation failed", "reconciliation retry window expired", "notification delivery failed", "notification delivery timed out", "notification delivery canceled", messageTooLargeReason, DestinationURLRejected:
 		return message
 	}
 	for _, reason := range permanentStatusReasons {

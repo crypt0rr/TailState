@@ -1618,8 +1618,9 @@ func queuedNotices(t *testing.T, st *Store, after int64) ([]string, int64) {
 // TestBatchReportsHealthTransitionsOnce covers the store side of these notices:
 // ApplyBatch queues one for a baselined collector confirmed unsupported and for
 // an engaged mass-removal guard once per episode, never for a never-baselined
-// unsupported collector, and keeps the guard's attribution start only for its
-// own generation until the removals are recorded.
+// unsupported collector, reports a recovery only for a complete response, and
+// keeps the guard's attribution start only for its own generation until the
+// removals are recorded.
 func TestBatchReportsHealthTransitionsOnce(t *testing.T) {
 	ctx := context.Background()
 	st := testStore(t)
@@ -1666,6 +1667,14 @@ func TestBatchReportsHealthTransitionsOnce(t *testing.T) {
 	}
 	if got := apply(unsupported("policy", "")); len(got) != 0 {
 		t.Fatalf("a demoted collector was reported again: %q", got)
+	}
+	partial := policy
+	partial.Partial = true
+	if got := apply(partial); len(got) != 0 {
+		t.Fatalf("a partial response reported a recovery: %q", got)
+	}
+	if got := apply(policy); len(got) != 1 || !strings.Contains(got[0], "collector recovered") {
+		t.Fatalf("a complete response reported %q, want one recovery", got)
 	}
 	if detail := demotionDetail("unsupported (not available for this tailnet: HTTP 404)"); !strings.HasPrefix(detail, "not available for this tailnet: HTTP 404 on") {
 		t.Fatalf("demotion detail=%q", detail)

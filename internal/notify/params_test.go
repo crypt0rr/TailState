@@ -127,9 +127,9 @@ func TestServiceParamAllowlistMatchesShoutrrrKeys(t *testing.T) {
 
 // captured is one request seen by a mock provider.
 type captured struct {
-	host, path string
-	header     http.Header
-	body       string
+	host, path, query string
+	header            http.Header
+	body              string
 }
 
 // mockProviders is a transport that answers like each provider's API, so a
@@ -142,7 +142,7 @@ type mockProviders struct {
 func (m *mockProviders) RoundTrip(r *http.Request) (*http.Response, error) {
 	raw, _ := io.ReadAll(r.Body)
 	m.mu.Lock()
-	m.requests = append(m.requests, captured{host: r.URL.Host, path: r.URL.Path, header: r.Header.Clone(), body: string(raw)})
+	m.requests = append(m.requests, captured{host: r.URL.Host, path: r.URL.Path, query: r.URL.RawQuery, header: r.Header.Clone(), body: string(raw)})
 	m.mu.Unlock()
 	body := `{"ok":true}`
 	switch {
@@ -163,6 +163,12 @@ func (m *mockProviders) RoundTrip(r *http.Request) (*http.Response, error) {
 		body = `{"errcode":0,"errmsg":"ok"}`
 	case r.URL.Host == "ntfy.sh":
 		body = `{"id":"1","event":"message"}`
+	case r.URL.Host == "bark.example":
+		body = `{"code":200,"message":"success"}`
+	case r.URL.Host == "joinjoaomgcd.appspot.com":
+		body = `{"success":true}`
+	case r.URL.Host == "matrix.example":
+		body = `{"room_id":"!room:matrix.example","event_id":"$1"}`
 	}
 	if strings.HasSuffix(r.URL.Host, "logic.azure.com") {
 		return &http.Response{StatusCode: http.StatusAccepted, Header: http.Header{}, Body: http.NoBody, Request: r}, nil

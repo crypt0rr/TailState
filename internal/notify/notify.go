@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,8 +23,14 @@ import (
 
 	"github.com/nicholas-fedor/shoutrrr"
 	"github.com/nicholas-fedor/shoutrrr/pkg/services/chat/discord"
+	"github.com/nicholas-fedor/shoutrrr/pkg/services/chat/lark"
 	"github.com/nicholas-fedor/shoutrrr/pkg/services/chat/matrix"
 	"github.com/nicholas-fedor/shoutrrr/pkg/services/chat/slack"
+	"github.com/nicholas-fedor/shoutrrr/pkg/services/chat/telegram"
+	"github.com/nicholas-fedor/shoutrrr/pkg/services/chat/wecom"
+	"github.com/nicholas-fedor/shoutrrr/pkg/services/chat/zulip"
+	"github.com/nicholas-fedor/shoutrrr/pkg/services/push/mqtt"
+	"github.com/nicholas-fedor/shoutrrr/pkg/services/sms/twilio"
 	"github.com/nicholas-fedor/shoutrrr/pkg/types"
 
 	"github.com/crypt0rr/tailstate/internal/textutil"
@@ -93,7 +100,12 @@ func (t rejectRedirectTransport) RoundTrip(req *http.Request) (*http.Response, e
 	if err != nil {
 		return nil, err
 	}
-	t.record.observe(response)
+	// Shoutrrr sends no message with DELETE. It removes the event queue its
+	// Zulip limits lookup created, after the message, so that answer must not
+	// replace the provider's answer to the message.
+	if req.Method != http.MethodDelete {
+		t.record.observe(response)
+	}
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
 		_ = response.Body.Close()
 		return nil, fmt.Errorf("redirect response %s", response.Status)
@@ -294,6 +306,10 @@ func (s *SenderImpl) SendPrepared(ctx context.Context, serviceURL string, messag
 				delivery.Permanent = delivery.Permanent || classified.Permanent
 				delivery.Reason = classified.Reason
 			}
+			if localSizeError(sendErr) {
+				delivery.Permanent = true
+				delivery.Reason = messageTooLargeReason
+			}
 			return delivery
 		}
 	}
@@ -322,8 +338,8 @@ type DeliveryError struct {
 	RetryAfter time.Duration
 	Permanent  bool
 	// Reason is a fixed reason TailState chose for the failure (see
-	// slackError); SafeDeliveryError persists it only when it is on the
-	// allowlist.
+	// slackError and localSizeError); SafeDeliveryError persists it only when
+	// it is on the allowlist.
 	Reason string
 }
 
@@ -351,11 +367,33 @@ func permanentDeliveryFailure(message string, status int) bool {
 	return messageTooLarge(message)
 }
 
-// messageTooLarge recognises Shoutrrr's local size rejections, which happen
-// before any HTTP request is made.
+// localSizeErrors are the errors the pinned Shoutrrr services return when a
+// message, or its Zulip topic, is over a limit they check themselves before
+// sending it. Matching the exported errors instead of their text makes a
+// dependency update that drops or renames one fail the build.
+var localSizeErrors = []error{
+	lark.ErrLargeMessage,
+	mqtt.ErrMessageTooLarge,
+	telegram.ErrMessageTooLong,
+	twilio.ErrMessageTooLong,
+	wecom.ErrLargeMessage,
+	zulip.ErrMessageTooLong,
+	zulip.ErrTopicTooLong,
+}
+
+// localSizeError reports a Shoutrrr size rejection that made no message
+// request. The provider never answered, so without this it would look like a
+// connection failure and hold back later messages for the whole retry window.
+func localSizeError(err error) bool {
+	return slices.ContainsFunc(localSizeErrors, func(target error) bool { return errors.Is(err, target) })
+}
+
+// messageTooLarge recognises a size rejection from its text, for callers that
+// only have the message and for PagerDuty, whose local size error Shoutrrr
+// does not export.
 func messageTooLarge(message string) bool {
 	lower := strings.ToLower(message)
-	return strings.Contains(lower, "exceeds the max length") || strings.Contains(lower, "exceeds max size") || strings.Contains(lower, "message too long")
+	return strings.Contains(lower, "exceeds the max length") || strings.Contains(lower, "exceeds max size") || strings.Contains(lower, "message too long") || strings.Contains(lower, "event is larger than")
 }
 
 // IsPermanent reports whether err is a delivery failure that retrying the
@@ -378,6 +416,11 @@ func SafeDeliveryError(err error) string {
 	var delivery *DeliveryError
 	if errors.As(err, &delivery) && delivery != nil {
 		if delivery.Permanent {
+			// A local size check rejected the message, so a status can only
+			// come from an earlier request, such as Zulip's limits lookup.
+			if delivery.Reason == messageTooLargeReason {
+				return messageTooLargeReason
+			}
 			if reason, ok := permanentStatusReasons[delivery.Status]; ok {
 				return reason
 			}

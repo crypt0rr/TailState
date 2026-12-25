@@ -179,6 +179,7 @@ func (s *Server) settingsPost(w http.ResponseWriter, r *http.Request) {
 	// the identity change does not dead-letter them.
 	before := s.enabledDestinations(r.Context())
 	fields := settingsChangeFields(configured, current, input)
+	saved := settingsSavedMessage(configured, fields)
 	if stepUp {
 		fields = append(fields, stepUpField)
 	}
@@ -192,7 +193,47 @@ func (s *Server) settingsPost(w http.ResponseWriter, r *http.Request) {
 		s.recordAdmin(r, auth.ref, adminChange{event: store.AuditSettingsChanged, fields: fields, highRisk: true}, before, 0)
 	}
 	s.engine.Wake()
-	http.Redirect(w, r, "/status", http.StatusSeeOther)
+	s.redirectWithFlash(w, r, "/status", flashKindSuccess, saved)
+}
+
+// settingsFieldLabels names the fields of settingsChangeFields for the
+// success message. A removed webhook secret has its own sentence.
+var settingsFieldLabels = map[string]string{
+	"tailnet":             "tailnet",
+	"oauth_client_id":     "OAuth client ID",
+	"oauth_client_secret": "OAuth client secret",
+	"device_interval":     "device poll interval",
+	"inventory_interval":  "inventory poll interval",
+	"oauth_scopes":        "OAuth scopes",
+	"expiry_warning_days": "expiry warning windows",
+	"expiry_tag_filter":   "expiry tag filter",
+	"webhook_secret":      "webhook secret",
+}
+
+// settingsSavedMessage says what a settings save changed, by name only. An
+// operator who meant to remove or replace a secret can see whether that
+// happened.
+func settingsSavedMessage(configured bool, fields []string) string {
+	message := "Monitoring settings saved."
+	if !configured {
+		return message
+	}
+	if len(fields) == 0 {
+		return message + " Nothing was changed."
+	}
+	var changed []string
+	for _, field := range fields {
+		if label, ok := settingsFieldLabels[field]; ok {
+			changed = append(changed, label)
+		}
+	}
+	if len(changed) > 0 {
+		message += " Changed: " + strings.Join(changed, ", ") + "."
+	}
+	if containsField(fields, "webhook_secret_cleared") {
+		message += " The webhook secret was removed."
+	}
+	return message
 }
 
 // settingsInputError validates the settings form locally and, when valid,

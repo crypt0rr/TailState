@@ -196,9 +196,10 @@ func accessibilityFixtures() map[string]pageData {
 	now := time.Now().UTC()
 	earlier := now.Add(-3 * time.Minute)
 	return map[string]pageData{
-		"setup": {Error: "Passwords do not match.", Challenge: "challenge"},
-		"login": {Error: "Invalid password.", Challenge: "challenge"},
-		"reset": {Error: "The reset token is invalid or expired.", Challenge: "challenge"},
+		"setup":  {Error: "Passwords do not match.", Challenge: "challenge"},
+		"login":  {Error: "Invalid password.", Challenge: "challenge"},
+		"reload": {ReloadURL: "/login?next=%2Fstatus&reloaded=1"},
+		"reset":  {Error: "The reset token is invalid or expired.", Challenge: "challenge"},
 		"status": {CSRF: "csrf", Status: store.Status{
 			Configured: true, BaselineAt: &earlier, BaselineReady: true,
 			ResourceCounts: map[string]int{"devices": 2},
@@ -362,7 +363,7 @@ func TestDestinationButtonsHaveDistinctAccessibleNames(t *testing.T) {
 
 func TestTemplatesAreReadableAndStylesSupportBothThemes(t *testing.T) {
 	entries, err := fs.Glob(assets, "templates/*.html")
-	if err != nil || len(entries) != 7 {
+	if err != nil || len(entries) != 8 {
 		t.Fatalf("templates=%v err=%v", entries, err)
 	}
 	for _, name := range entries {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -122,8 +123,7 @@ func TestLoginNeverRedirectsOffSite(t *testing.T) {
 			t.Fatalf("login with next=%q redirected to %q", next, response.Header().Get("Location"))
 		}
 	}
-	page := httptest.NewRecorder()
-	server.Handler().ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/login?next="+url.QueryEscape("/history?resource=laptop"), nil))
+	page := sameOriginGet(server, "/login?next="+url.QueryEscape("/history?resource=laptop"), nil)
 	inputs := htmlElements(htmlDocument(t, page.Body.String()), func(node *html.Node) bool {
 		name, _ := htmlAttr(node, "name")
 		return node.Data == "input" && name == "next"
@@ -152,6 +152,162 @@ func TestLoginNeverRedirectsOffSite(t *testing.T) {
 	}
 }
 
+// sameOriginGet is a navigation that a TailState page started, as the browser
+// describes it.
+func sameOriginGet(server *Server, target string, cookies []*http.Cookie) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodGet, target, nil)
+	request.Header.Set("Sec-Fetch-Site", "same-origin")
+	for _, cookie := range cookies {
+		request.AddCookie(cookie)
+	}
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	return response
+}
+
+// openLink opens target the way a browser with cookies does when the
+// navigation starts on site (a Sec-Fetch-Site value). SameSite=Strict cookies
+// are withheld from a cross-site navigation and from the redirects it leads
+// to. A meta refresh is a new navigation, started by the page that holds it.
+// sendsSite is false for a browser or proxy that omits Sec-Fetch-Site. The
+// result is every address requested and the last response.
+func openLink(t *testing.T, server *Server, target, site string, sendsSite bool, cookies []*http.Cookie) ([]string, *httptest.ResponseRecorder) {
+	t.Helper()
+	var visited []string
+	for range 10 {
+		visited = append(visited, target)
+		request := httptest.NewRequest(http.MethodGet, target, nil)
+		if sendsSite {
+			request.Header.Set("Sec-Fetch-Site", site)
+		}
+		if site != "cross-site" {
+			for _, cookie := range cookies {
+				request.AddCookie(cookie)
+			}
+		}
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, request)
+		if location := response.Header().Get("Location"); location != "" {
+			target = location
+			continue
+		}
+		refresh, ok := immediateRefresh(t, response.Body.String())
+		if !ok {
+			return visited, response
+		}
+		target, site = refresh, "same-origin"
+	}
+	t.Fatalf("navigation never settles: %q", visited)
+	return nil, nil
+}
+
+// immediateRefresh returns the target of a page's zero-delay meta refresh.
+func immediateRefresh(t *testing.T, body string) (string, bool) {
+	t.Helper()
+	for _, meta := range htmlElements(htmlDocument(t, body), htmlTag("meta")) {
+		if kind, _ := htmlAttr(meta, "http-equiv"); !strings.EqualFold(kind, "refresh") {
+			continue
+		}
+		content, _ := htmlAttr(meta, "content")
+		return strings.CutPrefix(content, "0;url=")
+	}
+	return "", false
+}
+
+// showsLogin reports whether page is the sign-in form.
+func showsLogin(page *httptest.ResponseRecorder) bool {
+	return page.Code == http.StatusOK && strings.Contains(page.Body.String(), `action="/login"`)
+}
+
+// TestCrossSiteDeepLinkReachesPageWithSession guards the way from an alert in
+// a web chat to History. The browser withholds the SameSite=Strict session
+// cookie from that link, so TailState reloads the login address once from its
+// own page. A signed-in operator then reaches the linked page, and anyone
+// else gets the login form. The cookies stay SameSite=Strict.
+func TestCrossSiteDeepLinkReachesPageWithSession(t *testing.T) {
+	server, _, setupToken := testServer(t)
+	claimCoverageAdmin(t, server, setupToken)
+	login := loginWithNext(t, server, "")
+	cookies := login.Result().Cookies()
+	for _, name := range []string{sessionCookieBase, csrfCookieBase} {
+		if cookie := findCookie(t, login, name); cookie.SameSite != http.SameSiteStrictMode {
+			t.Fatalf("%s has SameSite=%v, want Strict", name, cookie.SameSite)
+		}
+	}
+
+	const (
+		link     = "/history?batch=1&resource=%22a%26b%22+%3Cc%3E"
+		next     = "/login?next=%2Fhistory%3Fbatch%3D1%26resource%3D%2522a%2526b%2522%2B%253Cc%253E"
+		reloaded = next + "&reloaded=1"
+	)
+	for _, sendsSite := range []bool{true, false} {
+		visited, page := openLink(t, server, link, "cross-site", sendsSite, cookies)
+		if want := []string{link, next, reloaded, link}; !slices.Equal(visited, want) {
+			t.Fatalf("signed in, Sec-Fetch-Site sent=%t: visited %q, want %q", sendsSite, visited, want)
+		}
+		if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "<title>TailState history</title>") {
+			t.Fatalf("signed in, Sec-Fetch-Site sent=%t: status %d, not the History page", sendsSite, page.Code)
+		}
+
+		visited, page = openLink(t, server, link, "cross-site", sendsSite, nil)
+		if want := []string{link, next, reloaded}; !slices.Equal(visited, want) {
+			t.Fatalf("no session, Sec-Fetch-Site sent=%t: visited %q, want %q", sendsSite, visited, want)
+		}
+		if !showsLogin(page) || strings.Contains(page.Body.String(), reloadedParameter) {
+			t.Fatalf("no session, Sec-Fetch-Site sent=%t: want the login form without the marker: %s", sendsSite, page.Body.String())
+		}
+	}
+
+	// The page in between works under the site's Content-Security-Policy,
+	// offers a link where automatic refreshes are blocked, and sets no cookie.
+	bounce := authGet(t, server, next, nil)
+	document := assertAccessiblePage(t, "reload", bounce.Body.String())
+	links := htmlElements(document, htmlTag("a"))
+	if len(links) != 1 {
+		t.Fatalf("reload page has %d links, want one", len(links))
+	}
+	if href, _ := htmlAttr(links[0], "href"); href != reloaded {
+		t.Fatalf("reload page links to %q, want %q", href, reloaded)
+	}
+	if bounce.Code != http.StatusOK || len(bounce.Result().Cookies()) != 0 || bounce.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("reload page status=%d cookies=%v headers=%v", bounce.Code, bounce.Result().Cookies(), bounce.Header())
+	}
+}
+
+// TestLoginFormShownWithoutNeedlessReload checks every visit to the login
+// page that a reload cannot help: they show the form (or the page) at once.
+func TestLoginFormShownWithoutNeedlessReload(t *testing.T) {
+	server, st, setupToken := testServer(t)
+	cookies := claimCoverageAdmin(t, server, setupToken)
+	const next = "/login?next=%2Fhistory"
+	for _, test := range []struct {
+		name, target, site string
+	}{
+		{"direct visit", "/login", "none"},
+		{"link to the login page on another site", "/login", "cross-site"},
+		{"unsafe return target", "/login?next=%2F%2Fevil.example", "cross-site"},
+		{"already reloaded", next + "&reloaded=1", "cross-site"},
+		{"navigation within TailState", next, "same-origin"},
+		{"navigation from a sibling host", next, "same-site"},
+	} {
+		if visited, page := openLink(t, server, test.target, test.site, true, nil); len(visited) != 1 || !showsLogin(page) {
+			t.Fatalf("%s: visited %q, want the login form at once", test.name, visited)
+		}
+	}
+	if visited, page := openLink(t, server, "/login", "none", false, nil); len(visited) != 1 || !showsLogin(page) {
+		t.Fatalf("direct visit without Sec-Fetch-Site: visited %q, want the login form at once", visited)
+	}
+	if visited, page := openLink(t, server, "/history", "same-origin", true, cookies); len(visited) != 1 || page.Code != http.StatusOK {
+		t.Fatalf("signed-in navigation within TailState: visited %q status=%d", visited, page.Code)
+	}
+
+	// The browser did send a cookie, so a reload cannot add one.
+	st.DeleteSession(context.Background(), sessionFrom(t, sessionOnly(cookies)))
+	if visited, page := openLink(t, server, next, "none", false, cookies); len(visited) != 1 || !showsLogin(page) {
+		t.Fatalf("expired session: visited %q, want the login form at once", visited)
+	}
+}
+
 func TestStaleSessionPostReturnsToPageAfterLogin(t *testing.T) {
 	server, st, setupToken := testServer(t)
 	cookies := claimCoverageAdmin(t, server, setupToken)
@@ -173,7 +329,7 @@ func TestStaleSessionPostReturnsToPageAfterLogin(t *testing.T) {
 	if !cookieCleared(stale, "tailstate_session") || !cookieCleared(stale, "tailstate_csrf") {
 		t.Fatal("stale session cookies were not cleared")
 	}
-	loginPage := authGet(t, server, stale.Header().Get("Location"), mergeCookies(cookies, stale))
+	loginPage := sameOriginGet(server, stale.Header().Get("Location"), mergeCookies(cookies, stale))
 	if loginPage.Code != http.StatusOK || !strings.Contains(loginPage.Body.String(), `name="next" value="/settings"`) {
 		t.Fatalf("login page status=%d does not carry the return page", loginPage.Code)
 	}

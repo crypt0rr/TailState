@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/net/html"
+
 	"github.com/crypt0rr/tailstate/internal/store"
 )
 
@@ -198,6 +200,142 @@ func TestStepUpRequiredForPersistenceGrantingActions(t *testing.T) {
 			t.Fatalf("log output contains a password: %q", password)
 		}
 	}
+}
+
+// renderedSettingsForm returns what a browser submits for the monitoring form
+// of page when the operator changes nothing: the value of every field, and a
+// checkbox only when it is ticked.
+func renderedSettingsForm(t *testing.T, page string) url.Values {
+	t.Helper()
+	forms := htmlElements(htmlDocument(t, page), func(node *html.Node) bool {
+		action, _ := htmlAttr(node, "action")
+		return node.Data == "form" && action == "/settings"
+	})
+	if len(forms) != 1 {
+		t.Fatalf("page has %d monitoring forms: %s", len(forms), page)
+	}
+	submitted := url.Values{}
+	for _, input := range htmlElements(forms[0], htmlTag("input")) {
+		name, _ := htmlAttr(input, "name")
+		value, _ := htmlAttr(input, "value")
+		if kind, _ := htmlAttr(input, "type"); kind == "checkbox" {
+			if _, checked := htmlAttr(input, "checked"); !checked {
+				continue
+			}
+			value = "on"
+		}
+		submitted.Set(name, value)
+	}
+	return submitted
+}
+
+// TestRefusedWebhookSecretRemovalSurvivesRetry guards the removal of a leaked
+// webhook secret: after a save that was refused or failed, the returned form
+// still asks for the removal. Correcting only what the page complains about
+// removes the secret, and the page that follows says so.
+func TestRefusedWebhookSecretRemovalSurvivesRetry(t *testing.T) {
+	webhookSecret := func(f *auditFixture) string {
+		settings, err := f.st.Settings(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return settings.WebhookSecret
+	}
+	for _, c := range []struct {
+		// The first attempt has value wrong in field, the retry has right.
+		name, field, wrong, right string
+		refusal                   string
+	}{
+		{"missing password", "current_password", "", testAdminPassword, "the current password is missing or incorrect"},
+		{"wrong password", "current_password", "not the password!", testAdminPassword, "the current password is missing or incorrect"},
+		{"invalid interval", "device_interval", "1", "60", "Device poll interval must be between"},
+		{"invalid expiry windows", "expiry_warning_days", "soon", "14, 3", "Expiry warning windows must be whole numbers of days"},
+		{"failed Tailscale test", "tailnet", "missing.example", "-", "Tailscale test failed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newAuditFixture(t)
+			f.addDestination(t, "Primary", auditDestinationURL("1"))
+			if response := f.post(t, "/settings", settingsForm("client", auditOAuthSecret, auditWebhookSecret, "60")); response.Code != http.StatusSeeOther {
+				t.Fatalf("configuring the webhook secret: %d %s", response.Code, response.Body.String())
+			}
+			first := renderedSettingsForm(t, authGet(t, f.server, "/settings", f.cookies).Body.String())
+			if first.Has("clear_webhook_secret") {
+				t.Fatal("the removal is requested before the operator ticked it")
+			}
+			first.Set("clear_webhook_secret", "on")
+			first.Set("current_password", testAdminPassword)
+			first.Set(c.field, c.wrong)
+			refused := f.post(t, "/settings", first)
+			if refused.Code != http.StatusOK || !strings.Contains(flashText(t, refused.Body.String(), "error"), c.refusal) {
+				t.Fatalf("first attempt not refused: %d %s", refused.Code, refused.Body.String())
+			}
+			if webhookSecret(f) != auditWebhookSecret {
+				t.Fatal("a refused save removed the webhook secret")
+			}
+
+			retry := renderedSettingsForm(t, refused.Body.String())
+			if retry.Get("current_password") != "" {
+				t.Fatal("the refused form repeats the password")
+			}
+			retry.Set("current_password", testAdminPassword)
+			retry.Set(c.field, c.right)
+			saved := f.post(t, "/settings", retry)
+			if saved.Code != http.StatusSeeOther {
+				t.Fatalf("retry: %d %s", saved.Code, saved.Body.String())
+			}
+			if webhookSecret(f) != "" {
+				t.Fatal("the retry succeeded and kept the webhook secret")
+			}
+			if message := flashText(t, followFlash(t, f.server, f.cookies, saved), "success"); message != "Monitoring settings saved. The webhook secret was removed." {
+				t.Fatalf("success message %q does not report the removal", message)
+			}
+		})
+	}
+}
+
+// TestSettingsSaveReportsWhatChanged checks the message after a settings
+// save. It names every changed setting and no value. A password that a
+// password manager filled in does not get in the way of an ordinary save, and
+// a save without the removal never claims one.
+func TestSettingsSaveReportsWhatChanged(t *testing.T) {
+	f := newAuditFixture(t)
+	f.addDestination(t, "Primary", auditDestinationURL("1"))
+	save := func(step string, form url.Values, want string) {
+		t.Helper()
+		response := f.post(t, "/settings", form)
+		if response.Code != http.StatusSeeOther {
+			t.Fatalf("%s: %d %s", step, response.Code, response.Body.String())
+		}
+		page := followFlash(t, f.server, f.cookies, response)
+		if message := flashText(t, page, "success"); message != want {
+			t.Fatalf("%s: message %q, want %q", step, message, want)
+		}
+		for _, value := range []string{auditOAuthSecret, auditWebhookSecret, "rotated-secret", testAdminPassword} {
+			if strings.Contains(page, value) {
+				t.Fatalf("%s: the page shows a secret", step)
+			}
+		}
+	}
+	save("first configuration", settingsForm("client", auditOAuthSecret, auditWebhookSecret, "60"), "Monitoring settings saved.")
+
+	filled := settingsForm("client", "", "", "60")
+	filled.Set("current_password", testAdminPassword)
+	save("unchanged with a filled-in password", filled, "Monitoring settings saved. Nothing was changed.")
+
+	everything := settingsForm("client-2", "rotated-secret", "rotated-secret", "90")
+	everything.Set("tailnet", "other.example")
+	everything.Set("inventory_interval", "600")
+	everything.Set("oauth_scopes", "devices:core:read")
+	everything.Set("expiry_warning_days", "7")
+	everything.Set("expiry_tag_filter", "tag:server")
+	save("every setting", everything, "Monitoring settings saved. Changed: tailnet, OAuth client ID, OAuth client secret, device poll interval, inventory poll interval, OAuth scopes, expiry warning windows, expiry tag filter, webhook secret.")
+
+	cleared := cloneForm(everything)
+	cleared.Set("device_interval", "120")
+	cleared.Set("webhook_secret", "")
+	cleared.Set("clear_webhook_secret", "on")
+	cleared.Set("current_password", testAdminPassword)
+	save("removal with another change", cleared, "Monitoring settings saved. Changed: device poll interval. The webhook secret was removed.")
 }
 
 // TestStepUpWrongPasswordIsThrottled guards the step-up against guessing: a

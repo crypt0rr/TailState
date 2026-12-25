@@ -18,6 +18,10 @@ var returnPages = map[string]bool{
 
 const maxReturnPathBytes = 2048
 
+// reloadedParameter marks a login address that the browser has already
+// reloaded once (see sessionMayBeWithheld).
+const reloadedParameter = "reloaded"
+
 // safeReturnPath validates a post-login return target and returns its
 // normalized same-site form (path plus query, never a scheme, host, or
 // fragment).
@@ -54,6 +58,25 @@ func loginURL(next string) string {
 		return "/login?" + url.Values{"next": {safe}}.Encode()
 	}
 	return "/login"
+}
+
+// sessionMayBeWithheld reports whether a signed-in browser may have opened
+// the login page without its session cookie. SameSite=Strict withholds the
+// cookie when a navigation starts on another site, for example from a link in
+// a web chat, and on every redirect that follows. A reload started by a
+// TailState page is a same-site navigation and carries the cookie again.
+//
+// The marker limits this to one reload, also in a browser that stores no
+// cookies. Sec-Fetch-Site only saves that reload when it says that the
+// navigation started on this site. Browsers omit it over plain HTTP, and
+// "none" says that no site started the navigation, not that the cookie was
+// sent; the reload does no harm in either case.
+func (s *Server) sessionMayBeWithheld(r *http.Request, next string) bool {
+	if next == "" || s.hasSessionCookie(r) || r.URL.Query().Has(reloadedParameter) {
+		return false
+	}
+	site := r.Header.Get("Sec-Fetch-Site")
+	return site != "same-origin" && site != "same-site"
 }
 
 // postReturnPage maps a form action to the page that rendered the form, so

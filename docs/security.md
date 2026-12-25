@@ -90,6 +90,19 @@ cannot keep a session alive. Sessions are identified in the list (and in the
 administrative audit log) by a short prefix of their stored token hash, which
 cannot be used to authenticate.
 
+The session cookie is `SameSite=Strict`, so a browser withholds it when a
+link on another website, such as a web chat, opens TailState. A signed-in
+administrator who follows such a link to Status, History, or Settings still
+gets there: when `/login` is opened with a page to return to and without a
+session cookie, TailState answers with a small page that reloads the same
+address once. That reload starts on TailState's own site, so the browser sends
+the cookie. Without a session, the login form appears after that one reload.
+The reload needs no JavaScript, never repeats, and is skipped when the
+browser's `Sec-Fetch-Site` header says that the navigation started on
+TailState's own site. Forms posted from another website still arrive without
+the cookie. A browser that blocks automatic page refreshes shows a link to
+follow instead.
+
 `Strict-Transport-Security: max-age=31536000` is sent only on requests that
 reached TailState over HTTPS: directly over TLS, or through a peer listed in
 `TAILSTATE_TRUSTED_PROXIES` whose `X-Forwarded-Proto` says `https`. A

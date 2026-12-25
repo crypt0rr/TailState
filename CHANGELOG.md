@@ -13,6 +13,13 @@ rollback requires restoring the backup taken before the upgrade. See
 
 ## [Unreleased]
 
+### Changed
+- After saving monitoring settings, the Status page names the settings that changed and says when the webhook secret was removed. Secret values are never shown (#399).
+- Signed-in administrators who open a TailState link from another website, such as a web chat, now reach Status, History, or Settings without signing in again. Without a session, the login form appears after at most one automatic reload. The session cookie stays `SameSite=Strict` (#419).
+
+### Fixed
+- Keep "Remove the configured webhook secret" ticked after a refused or failed settings save, so a retry with the right password removes the secret (#399).
+
 ## [0.20.5] - 2026-12-25
 
 - **Schema:** 17 (unchanged)

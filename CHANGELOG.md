@@ -16,6 +16,11 @@ rollback requires restoring the backup taken before the upgrade. See
 ### Changed
 - Update Shoutrrr to v0.25.1. Matrix sends join each configured room before posting, and Teams workflow URLs must include a signature. Re-test affected destinations after upgrading (#369).
 
+### Fixed
+- WeCom digests over 2,048 bytes and Twilio digests over 1,500 bytes are shortened to fit. Larger ones were rejected and dead-lettered; for WeCom this happened since 0.20.2 (#395).
+- A `title` set in a Discord, Mattermost, Telegram, Twilio, or Zulip destination URL now counts toward the message limit, so a full-size digest with such a title is no longer rejected or split (#395).
+- A Zulip topic that is longer than the server allows is dead-lettered at once as "message too large for this destination" instead of being retried for 24 hours and holding back later alerts. The size checks that Shoutrrr v0.25.1 adds for Twilio, MQTT, and PagerDuty are handled the same way (#395).
+
 ### Security
 - Build with Go 1.27.5 to include the standard-library fixes for HTTP, multipart, and JSON handling ([GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037), [GO-2026-7038](https://pkg.go.dev/vuln/GO-2026-7038), [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039), [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049), [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051), [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052), #361).
 - Update `golang.org/x/net` to v0.65.0, which includes its fixes for GO-2026-7051 and GO-2026-7052, and `golang.org/x/crypto` to v0.62.0 (#361).

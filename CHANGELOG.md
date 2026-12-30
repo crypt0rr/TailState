@@ -16,10 +16,14 @@ rollback requires restoring the backup taken before the upgrade. See
 ## [0.21.1] - 2026-12-30
 
 - **Schema:** 17 (unchanged)
-- **Rollback:** image-only rollback to 0.21.0 is safe.
+- **Rollback:** image-only rollback to 0.21.0 is safe. Disable any Fluxer, Healthchecks, or Watchgoose destinations first because 0.21.0 cannot deliver to them.
+
+### Added
+- Notification destinations now support Fluxer webhooks and Healthchecks and Watchgoose heartbeat pings through Shoutrrr 0.28.0 (#436).
 
 ### Changed
-- CI now checks the Dockerfile with Hadolint 2.19.0 (#437) and audits GitHub Actions workflows with zizmor 1.34.0 (#438). Application behavior is unchanged.
+- Backup and restore scripts now use an updated BusyBox 1.37 image digest (#383).
+- CI now checks the Dockerfile with Hadolint 2.19.0 (#437) and audits GitHub Actions workflows with zizmor 1.34.0 (#438).
 
 ## [0.21.0] - 2026-12-25
 

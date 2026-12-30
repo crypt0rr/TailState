@@ -18,22 +18,28 @@ import (
 // TestMaximumSizeMessagesAreAccepted sends a message of each budget through
 // the pinned Shoutrrr, so an update that lowers a limit fails there.
 var serviceMessageLimits = map[string]int{
-	"telegram":   4096,
-	"lark":       4096,
-	"wecom":      2048,
-	"ntfy":       4096,
-	"rocketchat": 5000,
-	"discord":    6000, // sent as embeds of at most 2000 characters, 6000 in total
-	"zulip":      10000,
-	"pushover":   1024,
-	"mattermost": 16383,
-	"twilio":     1500, // a margin below the 1600 characters an SMS body may have
+	"telegram":     4096,
+	"lark":         4096,
+	"wecom":        2048,
+	"ntfy":         4096,
+	"rocketchat":   5000,
+	"discord":      6000, // sent as embeds of at most 2000 characters, 6000 in total
+	"zulip":        10000,
+	"fluxer":       4000,  // keep the digest in one webhook message
+	"healthchecks": 10000, // default log size on self-hosted servers
+	"watchgoose":   10000,
+	"pushover":     1024,
+	"mattermost":   16383,
+	"twilio":       1500, // a margin below the 1600 characters an SMS body may have
 }
 
 // titleInBody are the services with a budget above that count a title against
 // the same limit as the body. Shoutrrr adds a title set in the destination
 // URL after TailState has fitted the message, so MessageLimit reserves it.
-var titleInBody = map[string]bool{"discord": true, "mattermost": true, "telegram": true, "twilio": true, "zulip": true}
+var titleInBody = map[string]bool{
+	"discord": true, "fluxer": true, "healthchecks": true,
+	"mattermost": true, "telegram": true, "twilio": true, "watchgoose": true, "zulip": true,
+}
 
 // titleSeparatorBytes is the longest separator Shoutrrr writes between a
 // title and the body: Zulip's blank line.

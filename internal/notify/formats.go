@@ -47,6 +47,7 @@ var schemeFormats = map[string]string{
 	"hangouts":      FormatSlack,
 	"mattermost":    FormatMarkdown,
 	"discord":       FormatMarkdown,
+	"fluxer":        FormatMarkdown,
 	"rocketchat":    FormatMarkdown,
 	"zulip":         FormatMarkdown,
 	"homeassistant": FormatMarkdown,
@@ -75,6 +76,8 @@ var schemeFormats = map[string]string{
 	"xmpp":          FormatPlain,
 	"xmpps":         FormatPlain,
 	"signalgrid":    FormatPlain,
+	"healthchecks":  FormatPlain,
+	"watchgoose":    FormatPlain,
 }
 
 // ValidateFormat accepts an explicit format override or FormatAuto.

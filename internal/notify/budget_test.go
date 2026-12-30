@@ -68,6 +68,8 @@ func TestDigestFitsEveryServiceBudget(t *testing.T) {
 var serviceURLs = map[string]string{
 	"bark":          "bark://:devicekey@bark.example",
 	"discord":       discordURL,
+	"fluxer":        "fluxer://chat.example/api/webhooks/1447000000000000000/token",
+	"healthchecks":  "healthchecks://hc.example/ping/5bf66975-d4c7-4bf5-bcc8-b8d8a82ea278",
 	"generic":       "generic://hooks.example.com/hook",
 	"googlechat":    googleChatURL,
 	"gotify":        gotifyURL,
@@ -91,6 +93,7 @@ var serviceURLs = map[string]string{
 	"teams":         teamsURL,
 	"telegram":      telegramURL,
 	"twilio":        "twilio://AC" + strings.Repeat("0", 32) + ":token@+18005550100/+18005550101",
+	"watchgoose":    "watchgoose://5bf66975-d4c7-4bf5-bcc8-b8d8a82ea278",
 	"wecom":         wecomURL,
 	"zulip":         "zulip://bot%40example.com:key@zulip.example/?stream=ops&topic=alerts",
 }

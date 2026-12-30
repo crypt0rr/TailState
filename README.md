@@ -43,7 +43,7 @@ start, set it in `.env` to the newest version listed in the
 for example:
 
 ```dotenv
-TAILSTATE_IMAGE=ghcr.io/crypt0rr/tailstate:0.21.0
+TAILSTATE_IMAGE=ghcr.io/crypt0rr/tailstate:0.21.1
 ```
 
 Then pull and start it:

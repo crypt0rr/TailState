@@ -13,8 +13,17 @@ rollback requires restoring the backup taken before the upgrade. See
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-30
+
+- **Schema:** 17 (unchanged)
+- **Rollback:** image-only rollback to 0.21.0 is safe. Disable any Fluxer, Healthchecks, or Watchgoose destinations first because 0.21.0 cannot deliver to them.
+
 ### Added
 - Notification destinations now support Fluxer webhooks and Healthchecks and Watchgoose heartbeat pings through Shoutrrr 0.28.0 (#436).
+
+### Changed
+- Backup and restore scripts now use an updated BusyBox 1.37 image digest (#383).
+- CI now checks the Dockerfile with Hadolint 2.19.0 (#437) and audits GitHub Actions workflows with zizmor 1.34.0 (#438).
 
 ## [0.21.0] - 2026-12-25
 
@@ -421,7 +430,8 @@ Releases before 0.11.16 are described in their
 [GitHub release notes](https://github.com/crypt0rr/TailState/releases); their
 schema versions are listed in [UPGRADING.md](UPGRADING.md#schema-history).
 
-[Unreleased]: https://github.com/crypt0rr/TailState/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/crypt0rr/TailState/compare/v0.21.1...HEAD
+[0.21.1]: https://github.com/crypt0rr/TailState/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/crypt0rr/TailState/compare/v0.20.5...v0.21.0
 [0.20.5]: https://github.com/crypt0rr/TailState/compare/v0.20.4...v0.20.5
 [0.20.4]: https://github.com/crypt0rr/TailState/compare/v0.20.3...v0.20.4

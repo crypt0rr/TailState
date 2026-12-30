@@ -163,7 +163,7 @@ func (m *mockProviders) RoundTrip(r *http.Request) (*http.Response, error) {
 		body = `{"errcode":0,"errmsg":"ok"}`
 	case r.URL.Host == "ntfy.sh":
 		body = `{"id":"1","event":"message"}`
-	case r.URL.Host == "bark.example":
+	case r.URL.Host == "bark.example", r.URL.Host == "api.signalgrid.co":
 		body = `{"code":200,"message":"success"}`
 	case r.URL.Host == "joinjoaomgcd.appspot.com":
 		body = `{"success":true}`

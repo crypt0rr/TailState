@@ -13,6 +13,9 @@ rollback requires restoring the backup taken before the upgrade. See
 
 ## [Unreleased]
 
+### Added
+- Notification destinations now support Fluxer webhooks and Healthchecks and Watchgoose heartbeat pings through Shoutrrr 0.28.0 (#436).
+
 ## [0.21.0] - 2026-12-25
 
 - **Schema:** 17 (unchanged)

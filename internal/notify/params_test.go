@@ -146,6 +146,8 @@ func (m *mockProviders) RoundTrip(r *http.Request) (*http.Response, error) {
 	m.mu.Unlock()
 	body := `{"ok":true}`
 	switch {
+	case r.URL.Host == "hc.example":
+		body = "OK"
 	case r.URL.Host == "hooks.slack.com":
 		body = "ok"
 	case strings.Contains(r.URL.Host, "gotify"):

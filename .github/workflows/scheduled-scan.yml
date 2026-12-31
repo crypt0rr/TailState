@@ -52,7 +52,10 @@ jobs:
           set -euo pipefail
           tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
           echo "release=ghcr.io/crypt0rr/tailstate:${tag#v}" >> "$GITHUB_OUTPUT"
-          echo "sidecar=$(bash scripts/backup-image.sh)" >> "$GITHUB_OUTPUT"
+          backup_image="$(bash scripts/backup-image.sh)"
+          echo "sidecar=$backup_image" >> "$GITHUB_OUTPUT"
+          config="$(bash scripts/backup-scan-config.sh "$backup_image")"
+          echo "config=$config" >> "$GITHUB_OUTPUT"
       - name: Scan latest image
         id: latest
         continue-on-error: true
@@ -75,6 +78,7 @@ jobs:
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: ${{ steps.images.outputs.sidecar }}
+          config: ${{ steps.images.outputs.config }}
           fail-build: true
           severity-cutoff: high
       - name: Summarize

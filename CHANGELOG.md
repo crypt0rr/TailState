@@ -13,6 +13,22 @@ rollback requires restoring the backup taken before the upgrade. See
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-12-31
+
+- **Schema:** 17 (unchanged)
+- **Rollback:** image-only rollback to 0.21.1 is safe. Before rolling back, reconfigure any MQTT destinations that require WebSocket or MQTT 3.1.1.
+
+### Added
+- MQTT notifications now support WebSocket connections and brokers that only accept MQTT 3.1.1 through Shoutrrr 0.29.0 (#443).
+
+### Fixed
+- Healthchecks pings now require a confirmation from the server. A proxy sign-in page no longer counts as a successful ping (#443).
+- Several notification providers now avoid duplicate retries after accepting a message and returning a large response. Shoutrrr also redacts credentials echoed in provider errors (#443).
+
+### Changed
+- CI now lints the Dockerfile with Hadolint 2.20.0 (#442).
+- Backup image scans exclude CVE-2026-157324 only for the pinned BusyBox 1.37.0 image. TailState never starts the affected HTTP server (#443).
+
 ## [0.21.1] - 2026-12-30
 
 - **Schema:** 17 (unchanged)
@@ -430,7 +446,8 @@ Releases before 0.11.16 are described in their
 [GitHub release notes](https://github.com/crypt0rr/TailState/releases); their
 schema versions are listed in [UPGRADING.md](UPGRADING.md#schema-history).
 
-[Unreleased]: https://github.com/crypt0rr/TailState/compare/v0.21.1...HEAD
+[Unreleased]: https://github.com/crypt0rr/TailState/compare/v0.21.2...HEAD
+[0.21.2]: https://github.com/crypt0rr/TailState/compare/v0.21.1...v0.21.2
 [0.21.1]: https://github.com/crypt0rr/TailState/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/crypt0rr/TailState/compare/v0.20.5...v0.21.0
 [0.20.5]: https://github.com/crypt0rr/TailState/compare/v0.20.4...v0.20.5

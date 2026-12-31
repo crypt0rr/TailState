@@ -1,0 +1,12 @@
+# CVE-2026-157324 affects BusyBox httpd forwarding Proxy headers to CGI.
+# TailState never starts httpd or CGI. Backup and restore use local file
+# tools, and the network check uses nc as a client. Remove this exception
+# before introducing httpd or CGI, or when replacing the pinned image.
+# https://nvd.nist.gov/vuln/detail/CVE-2026-157324
+ignore:
+  - vulnerability: CVE-2026-157324
+    package:
+      name: busybox
+      version: "1.37.0"
+      type: binary
+      location: /bin/busybox

@@ -151,15 +151,19 @@ jobs:
           docker pull "$arm64_image"
           docker tag "$arm64_image" tailstate:release-candidate-arm64
       - name: Prepare pinned backup sidecar
+        id: backup
         run: |
           set -euo pipefail
           backup_image="$(bash scripts/backup-image.sh)"
           docker pull "$backup_image"
           docker tag "$backup_image" tailstate:backup-sidecar
+          config="$(bash scripts/backup-scan-config.sh "$backup_image")"
+          echo "config=$config" >> "$GITHUB_OUTPUT"
       - name: Scan backup sidecar
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: tailstate:backup-sidecar
+          config: ${{ steps.backup.outputs.config }}
           fail-build: true
           severity-cutoff: high
       - name: Scan amd64 release candidate
